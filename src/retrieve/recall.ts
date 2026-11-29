@@ -19,11 +19,12 @@
  *
  * The session-level inputs are HOST-NEUTRAL: the hook keeps them in the per-session seen state
  * (hooks/recall-seen.mjs `recall` field, cleared on compaction) — prompts since the last compaction and the last
- * prompts' key terms. Per-note facts (opened / written / anchor files touched) come from the Claude transcript only;
- * on Codex and Cursor they are null and every unseen note is hint-eligible.
+ * prompts' key terms. Per-note facts (opened / written / anchor files touched) come from the host's transcript
+ * (hooks/session-facts.mjs parseHostTranscript: Claude, Codex, Cursor); null only when the hook passed no transcript
+ * path, and then every unseen note is hint-eligible.
  */
 import { phrasesFor, readSurface, type Surface } from '../../hooks/surface.mjs';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import type { CodebaseIndex } from '../types.js';
 import { retrieve, prevExchange, type RetrieveResult } from './index.js';
 import { kbSearch, renderCompactPage } from '../kb/search.js';
@@ -31,7 +32,7 @@ import { notebookExists, logMetric } from '../kb/store.js';
 import { loadKbNotesIndex } from '../kb/notes-index.js';
 import { embedderDisabled } from '../../hooks/embed-client.mjs';
 import { reducePrompt } from '../../hooks/prompt-terms.mjs';
-import { parseTranscript, cleanPrompt, notHuman, sessionFacts, type TranscriptEvent, type Turn } from '../../hooks/session-facts.mjs';
+import { parseHostTranscript, readTranscriptFile, cleanPrompt, notHuman, sessionFacts, type TranscriptEvent, type Turn } from '../../hooks/session-facts.mjs';
 
 export type RecallHost = 'claude' | 'codex' | 'cursor';
 
@@ -49,7 +50,8 @@ export interface RecallRequest {
   prompt: string;
   host: RecallHost;
   session?: string;
-  /** Claude only: its transcript is what per-note facts and the previous exchange are read from. */
+  /** The host's transcript (Claude JSONL, Codex rollout, Cursor agent transcript): per-note facts and the previous
+   *  exchange are read from it. Absent → facts null, no previous exchange. */
   transcriptPath?: string;
   /** note ids this session was already shown or wrote (hooks/recall-seen.mjs) */
   seen?: string[];
@@ -64,7 +66,7 @@ export interface NoteFacts {
 
 export interface RecallCandidate {
   id: string; title: string; type: string; rank: number; score: number; raw?: number; source: 'embedding' | 'bm25';
-  /** null on hosts whose transcript is not parsed (Codex, Cursor) */
+  /** null when the hook passed no transcript path */
   facts: NoteFacts | null;
 }
 
@@ -187,13 +189,14 @@ export async function recall(root: string, index: CodebaseIndex | null, req: Rec
   const hasNb = notebookExists(root);
   const pc = promptContext(text, mem);
 
-  // Claude: the transcript gives the previous exchange and the per-note facts. This prompt may already be logged as
-  // the last turn: drop it (a turn is strictly before this prompt).
+  // The transcript gives the previous exchange and the per-note facts. This prompt may already be logged as the last
+  // turn: drop it (a turn is strictly before this prompt).
   let tx: { events: TranscriptEvent[]; turns: Turn[] } | null = null;
-  if (req.host === 'claude') {
-    tx = { events: [], turns: [] }; // first prompt: Claude has not created the transcript file yet
+  // Claude's hook always has a transcript (missing file = first prompt); Codex/Cursor only when the host sent a path
+  if (req.transcriptPath || req.host === 'claude') {
+    tx = { events: [], turns: [] }; // first prompt: the host may not have created the transcript file yet
     if (req.transcriptPath && existsSync(req.transcriptPath)) {
-      try { tx = parseTranscript(readFileSync(req.transcriptPath, 'utf8'), root); } catch { /* facts stay empty */ }
+      try { tx = parseHostTranscript(req.host, readTranscriptFile(req.transcriptPath), root); } catch { /* facts stay empty */ }
       const last = tx.turns.at(-1);
       if (last && !last.reply && last.prompt.trim() === text.trim()) tx.turns.pop();
     }
@@ -238,7 +241,7 @@ export async function recall(root: string, index: CodebaseIndex | null, req: Rec
   const log = {
     host: req.host, session: req.session ?? '', prompt: text.slice(0, 200),
     action: d.action, rule: d.rule, prompts: pc.prompts, terse: pc.terse, overlap: pc.overlap, seen: seen.length,
-    // Claude-only session context, for checking the host-neutral counter against the transcript
+    // transcript-derived session context, for checking the host-neutral counter against the transcript
     ...(tx ? { firstPrompt: tx.turns.length === 0, justCompacted: !!lastC && lastC > (tx.turns.at(-1)?.ts ?? '') } : {}),
     notesRanker: r?.state.notes.ranker ?? 'skipped', notesReason: r?.state.notes.reason, withVec: r?.state.notes.withVec, staleVec: r?.state.notes.staleVec, active: r?.state.notes.active,
     candidates: candidates.map(({ title: _t, ...c }) => ({ ...c, picked: d.ids.includes(c.id) })),

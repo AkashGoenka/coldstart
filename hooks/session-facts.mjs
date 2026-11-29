@@ -11,11 +11,19 @@
  * decision matrix instead. Vectors come from the embedder daemon's store (hooks/embedder-daemon.mjs), never embedded
  * here.
  *
- * Claude-only transcript format: Codex and Cursor get no per-note facts yet.
+ * Three transcript formats, one shape: parseClaudeTranscript (parseTranscript), parseCodexTranscript,
+ * parseCursorTranscript → { events, turns }; parseHostTranscript picks by host. What each host CAN'T give:
+ *   Codex  — nothing missing: ISO timestamp per record, hook context recorded as a developer message, compaction as
+ *            a `compacted` record. Shell-only tools, so opened/file come from evidence.mjs's command classifier.
+ *   Cursor — no per-record timestamps (only the minute-resolution <timestamp> inside each user query, so event times
+ *            are synthetic: turn time + ordinal ms), injected additional_context and tool results are NOT written to
+ *            the transcript (so no `shown` events — the hook's seen state covers those), no known compaction marker.
  */
 
 import { readFileSync, readdirSync, existsSync, openSync, readSync, closeSync } from "node:fs";
 import { join } from "node:path";
+import * as zlib from "node:zlib";
+import { codexToolClaims, cursorToolClaims, TIER } from "./evidence.mjs";
 import { DIM, RECIPE, embedKey, vectorsDir } from "./embed-recipe.mjs";
 import { repoCacheDir } from "./embed-client.mjs";
 import { openReader } from "./vector-store.mjs";
@@ -80,7 +88,10 @@ const stripNoise = (s) => s
   .replace(/<ide_opened_file>[\s\S]*?<\/ide_opened_file>/g, "")
   .trim();
 export const notHuman = (s) => !s
-  || /^<(command-|local-command|bash-|task-notification)/.test(s)
+  || /^<(command-|local-command|bash-|task-notification|hook_prompt)/.test(s)
+  || s.includes("<!-- coldstart:capture-")
+  || /^You have completed (?:work|a task now) and (?:have )?gathered knowledge/.test(s) // capture prompt (Cursor followup / Codex Stop)
+  || s.startsWith("The following is the Codex agent history whose request action you are assessing")
   || s.startsWith("Caveat:")
   || s.startsWith("[Request interrupted")
   || s.startsWith("This session is being continued from a previous conversation");
@@ -137,8 +148,150 @@ export function parseTranscript(text, root, beforeTs) {
       for (const b of c) if (b.type === "text") cur.reply += (cur.reply ? "\n" : "") + b.text;
     }
   }
-  events.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
-  return { events, turns };
+  return { events: sortEvents(events), turns };
+}
+
+/** A transcript file's text; Codex compresses finished rollouts to `.jsonl.zst` (a resumed thread may hand one). */
+export function readTranscriptFile(path) {
+  const buf = readFileSync(path);
+  if (!path.endsWith(".zst")) return buf.toString("utf8");
+  return typeof zlib.zstdDecompressSync === "function" ? zlib.zstdDecompressSync(buf).toString("utf8") : "";
+}
+
+/** A tool call's claims → opened (a note file read or edited) / file (a repo file read or edited). Mentions and
+ *  `coldstart gs` don't count, matching the Claude parser's Read/Edit/Write rule. */
+function claimEvents(claims, ts, events) {
+  for (const c of claims) {
+    if (c.tier < TIER.read) continue;
+    const nm = c.rel.match(/^\.coldstart\/notebook\/notes\/(.+)\.md$/);
+    if (nm) events.push({ ts, kind: "opened", v: nm[1] });
+    else if (!c.rel.startsWith(".coldstart/")) events.push({ ts, kind: "file", v: c.rel }); // worklists, capture instructions: not repo files
+  }
+}
+
+const sortEvents = (events) => events.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
+
+/** Codex wraps prompts that carry context: ambient blocks (`<in-app-browser-context>…</…>`), attached files /
+ *  review findings / referenced chats (`# Files mentioned by the user: …`), each followed by `## My request for
+ *  Codex:` or `## My request:` and then the typed prompt. Keep what follows the last such header. */
+function codexPrompt(raw) {
+  let s = String(raw ?? "");
+  const hs = [...s.matchAll(/(?:^|\n)## My request(?: for Codex)?:[ \t]*\n?/g)];
+  if (hs.length) { const h = hs.at(-1); s = s.slice(h.index + h[0].length); }
+  s = s.trim();
+  let m;
+  while ((m = s.match(/^<([a-z][\w-]*)[^>]*>[\s\S]*?<\/\1>\s*/))) s = s.slice(m[0].length);
+  return stripNoise(s);
+}
+
+/**
+ * Parse a Codex rollout (verified on 0.118 → 0.163 rollouts, 2026-11-29):
+ *   turns  — the human prompt is `event_msg item_completed {item:{type:"UserMessage"}}` (older: `event_msg
+ *            user_message`); `response_item message role:user` is NOT used — it also carries injected
+ *            <environment_context>, AGENTS.md and plugin lists. Reply = assistant `output_text`.
+ *   events — compact (`compacted` record) | shown (a note path in any response_item that isn't the agent's own
+ *            message or tool call: hook developer messages, tool outputs) | opened/file (tool calls via
+ *            evidence.mjs codexToolClaims).
+ */
+export function parseCodexTranscript(text, root, beforeTs) {
+  const events = [], turns = [];
+  let cur = null;
+  for (const l of text.split("\n")) {
+    if (!l || l[0] !== "{") continue;
+    const hasNote = l.includes("notebook/notes/");
+    if (!hasNote && !l.includes("UserMessage") && !l.includes('"user_message"') && !l.includes('"role":"assistant"')
+      && !l.includes('"compacted"') && !l.includes('_call"')) continue;
+    let e;
+    try { e = JSON.parse(l); } catch { continue; }
+    const ts = e.timestamp;
+    if (!ts || (beforeTs && ts >= beforeTs)) continue;
+    const p = e.payload ?? {};
+    if (e.type === "compacted") { events.push({ ts, kind: "compact" }); continue; }
+    if (e.type === "response_item") {
+      if (p.type === "custom_tool_call" || p.type === "function_call") { claimEvents(codexToolClaims(p, root), ts, events); continue; }
+      if (p.type === "message" && p.role === "assistant") {
+        if (cur && Array.isArray(p.content)) for (const b of p.content) if (b?.type === "output_text" && b.text) cur.reply += (cur.reply ? "\n" : "") + b.text;
+        continue;
+      }
+      if (hasNote) for (const m of l.matchAll(NOTE_PATH_RE)) events.push({ ts, kind: "shown", v: m[1] });
+      continue;
+    }
+    if (e.type !== "event_msg") continue;
+    let raw = null;
+    if (p.type === "item_completed" && p.item?.type === "UserMessage") {
+      raw = (p.item.content ?? []).filter((b) => b?.type === "text").map((b) => b.text).join("\n");
+    } else if (p.type === "user_message" && typeof p.message === "string") raw = p.message;
+    if (raw === null) continue;
+    const clean = codexPrompt(raw);
+    if (notHuman(clean)) continue;
+    cur = { ts, prompt: clean, reply: "" };
+    turns.push(cur);
+  }
+  return { events: sortEvents(events), turns };
+}
+
+const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+/** Cursor's `<timestamp>Wednesday, Nov 11, 2026, 12:40 AM (UTC+5:30)</timestamp>` → epoch ms (minute resolution). */
+export function cursorTimestamp(text) {
+  const m = String(text).match(/<timestamp>[^,<]*,\s*([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),\s*(\d{4}),\s*(\d{1,2}):(\d{2})\s*([AP]M)\s*\(UTC(?:([+-])(\d{1,2})(?::(\d{2}))?)?\)\s*<\/timestamp>/i);
+  if (!m) return null;
+  const mon = MONTHS[m[1].toLowerCase()];
+  if (mon === undefined) return null;
+  let h = +m[4] % 12;
+  if (m[6].toUpperCase() === "PM") h += 12;
+  const off = m[7] ? (m[7] === "-" ? -1 : 1) * ((+m[8]) * 60 + (+(m[9] ?? 0))) : 0;
+  return Date.UTC(+m[3], mon, +m[2], h, +m[5]) - off * 60000;
+}
+
+/**
+ * Parse a Cursor agent transcript (`~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl`, records
+ * `{role, message:{content}}`, verified 2026-11-29):
+ *   turns  — a user record whose text holds `<user_query>…</user_query>` (other user records are injected context,
+ *            e.g. <available_subagent_types>); time from its `<timestamp>`. Reply = assistant text blocks.
+ *   events — opened/file only (tool_use via evidence.mjs cursorToolClaims). Times are synthetic and monotonic:
+ *            the turn's minute + 1 ms per record, so ordering holds and note-creation compares stay minute-true.
+ * `beforeTs` as in parseTranscript.
+ */
+export function parseCursorTranscript(text, root, beforeTs) {
+  const events = [], turns = [];
+  let cur = null, last = null;
+  const next = (base) => { last = base !== null && (last === null || base > last) ? base : last === null ? null : last + 1; return last; };
+  for (const l of text.split("\n")) {
+    if (!l || l[0] !== "{") continue;
+    let e;
+    try { e = JSON.parse(l); } catch { continue; }
+    const c = e.message?.content;
+    if (!Array.isArray(c)) continue;
+    if (e.role === "user") {
+      const raw = c.filter((b) => b?.type === "text").map((b) => b.text).join("\n");
+      const q = raw.match(/<user_query>([\s\S]*?)<\/user_query>/);
+      const ms = next(cursorTimestamp(raw));
+      if (!q || ms === null) continue;
+      const ts = new Date(ms).toISOString();
+      if (beforeTs && ts >= beforeTs) break;
+      const clean = stripNoise(q[1]);
+      if (notHuman(clean)) { cur = null; continue; }
+      cur = { ts, prompt: clean, reply: "" };
+      turns.push(cur);
+    } else if (e.role === "assistant") {
+      const ms = next(null);
+      if (ms === null) continue; // before any timestamped prompt: no time to give it
+      const ts = new Date(ms).toISOString();
+      if (beforeTs && ts >= beforeTs) break;
+      for (const b of c) {
+        if (b?.type === "tool_use") claimEvents(cursorToolClaims(b, root), ts, events);
+        else if (b?.type === "text" && cur && b.text) cur.reply += (cur.reply ? "\n" : "") + b.text;
+      }
+    }
+  }
+  return { events: sortEvents(events), turns };
+}
+
+/** The host's transcript → { events, turns }. */
+export function parseHostTranscript(host, text, root, beforeTs) {
+  if (host === "codex") return parseCodexTranscript(text, root, beforeTs);
+  if (host === "cursor") return parseCursorTranscript(text, root, beforeTs);
+  return parseTranscript(text, root, beforeTs);
 }
 
 /** First-line timestamp of each note's raw log = when the note was created. */
