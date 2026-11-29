@@ -66,8 +66,15 @@ const techArticleJsonLd = {
       <h4 class="subhead">Where notes reach the agent</h4>
       <ul class="tight">
         <li><b>Summary lines on <code>find</code> results</b> — a past agent's verified overview, right where the file ranks. <span class="pill fresh"><span class="d"></span>fresh</span> means the file is byte-identical to when the summary was verified.</li>
-        <li><b>Recall at prompt time</b> — injected straight into the agent's context as a compact block before it acts. Matching notes arrive automatically; nothing matches means nothing injected.</li>
-        <li><b><code>kb search</code> / <code>kb lookup</code></b> — search the notebook and exact-address lookup before editing a file.</li>
+        <li><b>Recall at prompt time</b> — before the agent acts, recall picks one of three moves for each prompt:
+          <ul class="tight">
+            <li><b>show</b> on the first prompt of a session, after a compaction, and when the topic changes: up to three matching notes as title + gist + path, plus the matching code files when the embedding model is installed;</li>
+            <li><b>hint</b> on a follow-up that matches a note the agent hasn't seen: one line naming it and pointing at <code>kb search</code>;</li>
+            <li><b>silent</b> on a short continuation ("yes, go ahead") or when there is nothing new to point at.</li>
+          </ul>
+        </li>
+        <li><b>Nudges while the agent works</b> — when it goes in circles (a third grep in a row, a search that came back empty, the same file sliced again and again) it is pointed at the faster move: ask <code>kb search</code> a question, open the file it found, or answer. Once it has edited a second file, it is told which files git history says usually change with them.</li>
+        <li><b><code>kb search</code> / <code>kb lookup</code></b> — ask the notebook a question mid-task, and an exact-address lookup before editing a file.</li>
       </ul>
 
       <h4 class="subhead">Why it can be trusted</h4>
@@ -90,6 +97,10 @@ const techArticleJsonLd = {
         </div>
       </div>
 
+      <h4 class="subhead"><code>/seed-notes</code> — seed a fresh notebook</h4>
+      <p>A new notebook is empty until agents do real work in the repo. <code>/seed-notes</code> fills it in one run: a mapper picks the repo's main mechanisms, one investigator traces each, and a consolidator writes the notes (file notes for the files that matter, flows for how they connect, and an overview). An auditor then re-checks every "always", "only" and default claim against the code. Seeding a large codebase can cost quite a lot of tokens, so the agent asks before starting unless you asked for the seed yourself.</p>
+      <p style="margin-top:12px"><code>coldstart init</code> wires it as a <b>Claude Code</b> and <b>Codex</b> skill and as a <b>Cursor</b> slash command. On Claude Code and Codex the agent sees only a one-line description, and the full prompt loads when the skill is invoked. <code>/capture-notes</code> and <code>/repair-notes</code> are for you to type, and Claude Code no longer lists them to the agent at all.</p>
+
       <h4 class="subhead"><code>.coldstartignore</code> — files that never get notes</h4>
       <p><code>coldstart init</code> scaffolds <code>.coldstart/.coldstartignore</code> (gitignore syntax). Built-in defaults are <code>*.json</code>, lockfiles, <code>dist/</code>/<code>build/</code>/<code>coverage/</code>, minified files, binaries and images, and <code>.env*</code> (notes are committed; secrets must never enter them). Every collaborator gets that baseline; lines you add extend it on your machine.</p>
       <div class="term" style="margin-top:14px">
@@ -108,18 +119,23 @@ const techArticleJsonLd = {
     <section id="kb-search" class="doc-sec">
       <div class="cmd">
         <div class="name"><span class="c">coldstart kb search</span> <span class="badge">notebook</span></div>
-        <div class="sig">coldstart kb search &lt;terms…&gt; [--max N]</div>
-        <div class="desc">Search the notebook with plain task words, symbols, or file names. Returns ranked notes — the mid-task tool when your vocabulary shifts.</div>
+        <div class="sig">coldstart kb search "&lt;question&gt;" [--max N]</div>
+        <div class="desc">Ask it a question in one sentence: what you want to know, in plain words, plus the names you already know. It returns the matching notes (title, freshness, path, preview; top 8, <code>--max</code> for more) and then the code files ranked for the question, with what each one defines. The mid-task tool for when you know what you want to learn but not where it lives.</div>
       </div>
       <div class="term">
         <div class="term-bar"><span class="title">coldstart kb search</span></div>
         <div class="term-body">
-<span class="ln"><span class="c-prompt">$</span> <span class="c-cmd">coldstart kb search</span> tile save lifecycle</span>
+<span class="ln"><span class="c-prompt">$</span> <span class="c-cmd">coldstart kb search</span> "how does a tile get saved"</span>
 <span class="gap"></span>
-<span class="ln"><span class="c-ember">tile-save-lifecycle</span>  <span class="c-dim">flow · [fresh]</span></span>
-<span class="ln"><span class="c-ember">src/models.py · Tile</span>  <span class="c-dim">file · [fresh]</span></span>
+<span class="ln"><span class="c-ember">how a tile save reaches the database</span>  <span class="c-dim">flow · [fresh]</span></span>
+<span class="ln"><span class="c-ember">src/models.py</span>  <span class="c-dim">file · [fresh]</span></span>
+<span class="gap"></span>
+<span class="ln"><span class="c-dim"># Code files for: how does a tile get saved</span></span>
+<span class="ln">1. src/models.py  <span class="c-dim">defines: Tile, save</span></span>
+<span class="ln">2. src/views/tile.py  <span class="c-dim">defines: TileView</span></span>
         </div>
       </div>
+      <p style="margin-top:14px">With the local embedding model installed, notes are ranked by meaning and the code files are re-ordered for the question. Without it, both fall back to keyword matching and the file list is marked <code>lexical only</code>. Bare names work too, but then <code>coldstart find</code> is the sharper tool.</p>
     </section>
 
     <section id="kb-lookup" class="doc-sec">

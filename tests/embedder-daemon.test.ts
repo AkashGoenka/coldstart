@@ -20,7 +20,8 @@ import { MODEL_ID, RECIPE, DIM, embedKey, socketPath, vectorsDir, defaultRepoCac
 // @ts-ignore
 import { openReader } from '../hooks/vector-store.mjs';
 // @ts-ignore
-import { runGate, cleanBody } from '../hooks/recall-gate.mjs';
+import { cleanBody, notesWithVectors } from '../hooks/session-facts.mjs';
+import { retrieve } from '../src/retrieve/index.js';
 // @ts-ignore
 import { loadEmbedder } from '../hooks/embed-runtime.mjs';
 import { appendRecord } from '../src/kb/raw-log.js';
@@ -156,34 +157,35 @@ describe.skipIf(!HAVE_MODEL)('embedder daemon lifecycle (real model)', () => {
     expect(await ensureEmbedder()).toBe('cooldown');
   }, 120_000);
 
-  it('recall gate: notes-only repo (no keeper cache) → first prompt falls back, daemon embeds the notes, then ok', async () => {
+  it('prompt recall: notes-only repo (no keeper cache) → first prompt ranks by BM25, daemon embeds the notes, then embeddings', async () => {
     linkModel(models);
-    process.env.COLDSTART_EMBEDDER = ''; // the gate needs no opt-in — only an explicit off stops it
+    process.env.COLDSTART_EMBEDDER = ''; // note ranking needs no opt-in — only an explicit off stops it
     for (const n of ['keeper', 'watcher']) {
       appendRecord(root, { id: `note-${n}`, type: 'lesson', op: 'put', kind: 'gotcha', title: `About the ${n}`, body: `The ${n} debounces saves and patches the index.`, anchors: [] });
     }
     renderIds(root);
-    const prompt = 'how does the keeper debounce saves?';
-    expect(await runGate({ root, prompt, transcriptPath: '' })).toMatchObject({ status: 'unavailable', reason: 'vectors-stale(2)' });
+    const ask = () => retrieve(root, null, { text: 'how does the keeper debounce saves?', mode: 'prompt' });
+    expect((await ask()).state.notes).toMatchObject({ ranker: 'bm25', reason: 'no-vectors' });
     await until(async () => (await repoStatus())?.status === 'done');
     expect(existsSync(join(vectorsDir(defaultRepoCacheDir(root)), 'manifest.json'))).toBe(true); // unregistered repo → the default cache path
-    const g = await runGate({ root, prompt, transcriptPath: '' });
-    expect(g).toMatchObject({ status: 'ok', ids: expect.arrayContaining(['note-keeper', 'note-watcher']) });
-    expect(g.ms).toBeLessThan(3000);
+    const r = await ask();
+    expect(r.state.notes.ranker).toBe('embedding');
+    expect(r.notes.map((x) => x.id)).toEqual(expect.arrayContaining(['note-keeper', 'note-watcher']));
+    expect(r.ms.notes).toBeLessThan(3000);
     process.env.COLDSTART_EMBEDDER = '0';
-    expect(await runGate({ root, prompt, transcriptPath: '' })).toEqual({ status: 'unavailable', reason: 'embedder-off' });
+    expect((await ask()).state.notes).toMatchObject({ ranker: 'bm25', reason: 'embedder-off' });
   }, 120_000);
 
-  it('a daemon the gate started (no opt-in) embeds notes only — file sketches wait for the opt-in', async () => {
+  it('a daemon prompt recall started (no opt-in) embeds notes only — file sketches wait for the opt-in', async () => {
     linkModel(models); makeCache(['alpha beta', 'gamma delta']);
     process.env.COLDSTART_EMBEDDER = '';
-    registerRepo(root, cacheDir); // as a keeper save would, before the gate's prompt
+    registerRepo(root, cacheDir); // as a keeper save would, before the prompt
     appendRecord(root, { id: 'note-k', type: 'lesson', op: 'put', kind: 'gotcha', title: 'About k', body: 'k body.', anchors: [] });
     renderIds(root);
-    expect(await runGate({ root, prompt: 'about k', transcriptPath: '' })).toMatchObject({ reason: 'vectors-stale(1)' });
+    expect((await retrieve(root, null, { text: 'about k', mode: 'prompt' })).state.notes.withVec).toBe(0);
     const s = await until(async () => { const r = await repoStatus(); return r?.status === 'done' && r; });
     expect(s).toMatchObject({ total: 1, done: 1 }); // the 2 sketches were not queued
-    expect((await runGate({ root, prompt: 'about k', transcriptPath: '' })).status).toBe('ok'); // found via the registration
+    expect(notesWithVectors(root).ready.map((n: any) => n.id)).toEqual(['note-k']); // found via the registration
   }, 120_000);
 
   it('a repo re-registered with a new cache dir moves the daemon to the new store', async () => {

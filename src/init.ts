@@ -28,6 +28,7 @@
  * and the output envelope differ per host (Cursor capture parses its own JSONL).
  */
 
+import { SURFACE_FILE } from '../hooks/surface.mjs';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -37,6 +38,8 @@ import { ensureKeeper, waitForKeeperCache } from './keeper.js';
 import { initSkeleton, logMetric } from './kb/store.js';
 import { CAPTURE_SENTINEL } from '../hooks/capture-sentinel.mjs';
 import { disabledFlagPath, enabledFlagPath } from '../hooks/embed-recipe.mjs';
+import { embedderDisabled, embedderOff, notifyEmbedder, request as embedRequest } from '../hooks/embed-client.mjs';
+import { getCacheDir } from './cache/disk-cache.js';
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -747,9 +750,13 @@ export function wireClaudeCommand(cwd: string, cmd: UserCommand): 'created' | 'u
   // Claude substitutes ${CLAUDE_SESSION_ID} in the command markdown before the
   // leading `!` runs the bash, so capture targets the session the user typed
   // /capture-notes in. Other commands ignore the arg.
+  // disable-model-invocation: these are user-typed only (the hooks drive
+  // capture/repair on their own), so keep them out of the agent's skill
+  // listing entirely instead of spending context on every turn.
   return writeOwnedFile(path.join(cwd, '.claude', 'commands', `${cmd.name}.md`), `---
 description: ${cmd.description}
 allowed-tools: Bash(node:*)
+disable-model-invocation: true
 ---
 
 !\`${cmd.invocation('${CLAUDE_SESSION_ID}')}\`
@@ -828,6 +835,55 @@ function writeOwnedFile(filePath: string, body: string): 'created' | 'updated' {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, body);
   return existed ? 'updated' : 'created';
+}
+
+// ---------------------------------------------------------------------------
+// The seed-notes skill (prompt-only, no CLI invocation)
+// ---------------------------------------------------------------------------
+
+/** `seed-notes`: the multi-agent orchestrator that seeds a fresh notebook
+ *  (tested 2026-11-22). Unlike USER_COMMANDS it runs no shell command — the
+ *  body IS the prompt — so it lives outside that table. The body is
+ *  templates/seed-notes.md (single source; docs/seed-prompt.md points at it).
+ *
+ *  Wired for all three hosts. Unlike capture/repair it stays MODEL-invocable
+ *  on Claude and Codex (USER choice 2026-11-29): only name + description sit
+ *  in context; the ~2.5k token body loads on invoke. Because a run costs
+ *  many tokens on large codebases, the description and the body's first paragraph both tell the agent
+ *  to confirm first. Cursor gets a command (user-typed only). */
+export const SEED_COMMAND = 'seed-notes';
+const SEED_DESCRIPTION =
+  'Seed this repo\'s empty or young coldstart notebook with a one-time multi-agent run '
+  + '(can cost quite a lot of tokens on large codebases). Use only when the user explicitly asks to seed, bootstrap or map '
+  + 'the notebook; never start it on your own.';
+
+export function seedNotesBody(): string {
+  return fs.readFileSync(
+    path.resolve(path.dirname(path.dirname(__filename)), 'templates', 'seed-notes.md'), 'utf8');
+}
+
+/** Claude Code: a SKILL (not a command) so the agent can invoke it too. */
+export function wireClaudeSeedSkill(cwd: string): 'created' | 'updated' {
+  return writeOwnedFile(path.join(cwd, '.claude', 'skills', SEED_COMMAND, 'SKILL.md'), `---
+name: ${SEED_COMMAND}
+description: ${SEED_DESCRIPTION}
+---
+
+${seedNotesBody()}`);
+}
+
+export function wireCodexSeedSkill(cwd: string): 'created' | 'updated' {
+  return writeOwnedFile(path.join(cwd, '.agents', 'skills', SEED_COMMAND, 'SKILL.md'), `---
+name: ${SEED_COMMAND}
+description: ${SEED_DESCRIPTION}
+---
+
+${seedNotesBody()}`);
+}
+
+/** Cursor: a plain command (user-typed). */
+export function wireCursorSeedCommand(cwd: string): 'created' | 'updated' {
+  return writeOwnedFile(path.join(cwd, '.cursor', 'commands', `${SEED_COMMAND}.md`), seedNotesBody());
 }
 
 // Back-compat wrappers — the capture command predates the table above.
@@ -959,6 +1015,16 @@ export function wireCodexMcp(
 // ---------------------------------------------------------------------------
 
 type Experience = 'cli' | 'mcp';
+
+/** Record the experience for the HOOKS: they write text at runtime (nudges, preguard, recall hint) and must name
+ *  CLI commands or MCP tools to match the docs just written (hooks/surface.mjs reads it; no file = cli). */
+export function writeSurface(cwd: string, exp: Experience): 'created' | 'updated' {
+  const p = path.join(cwd, SURFACE_FILE);
+  const existed = fs.existsSync(p);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, JSON.stringify({ experience: exp }) + '\n');
+  return existed ? 'updated' : 'created';
+}
 type Client = 'claude' | 'cursor' | 'codex' | 'other';
 
 const FLAVOR = (exp: Experience): string => (exp === 'cli' ? 'CLI flavor' : 'MCP flavor');
@@ -997,6 +1063,7 @@ function setupClaude(cwd: string, exp: Experience): void {
   out(`  commands/     — ${wireClaudeCommand(cwd, USER_COMMANDS.capture)} /${CAPTURE_COMMAND} (capture notes on demand)`);
   out(`  commands/     — ${wireClaudeCommand(cwd, USER_COMMANDS.repair)} /${REPAIR_COMMAND} (fix notes that can't be found)`);
   removeRetiredCommand(path.join(cwd, '.claude', 'commands', `${REPAIR_ALIASES_COMMAND}.md`));
+  out(`  skills/       — ${wireClaudeSeedSkill(cwd)} /${SEED_COMMAND} (one-time notebook seed)`);
 }
 
 function setupCodex(cwd: string, exp: Experience): void {
@@ -1012,6 +1079,7 @@ function setupCodex(cwd: string, exp: Experience): void {
   out(`  .agents/skills — ${wireCodexSkill(cwd, USER_COMMANDS.capture)} $${CAPTURE_COMMAND} skill (capture notes on demand)`);
   out(`  .agents/skills — ${wireCodexSkill(cwd, USER_COMMANDS.repair)} $${REPAIR_COMMAND} skill (fix notes that can't be found)`);
   removeRetiredCommand(path.join(cwd, '.agents', 'skills', REPAIR_ALIASES_COMMAND, 'SKILL.md'));
+  out(`  .agents/skills — ${wireCodexSeedSkill(cwd)} $${SEED_COMMAND} skill (one-time notebook seed)`);
   if (typeof hooks !== 'object') {
     out('');
     out('  ⚠ Codex won\'t run these hooks until you trust them — untrusted hooks');
@@ -1040,6 +1108,7 @@ function setupCursor(cwd: string, exp: Experience): void {
   out(`  commands/     — ${wireCursorCommand(cwd, USER_COMMANDS.capture)} /${CAPTURE_COMMAND} (capture notes on demand)`);
   out(`  commands/     — ${wireCursorCommand(cwd, USER_COMMANDS.repair)} /${REPAIR_COMMAND} (fix notes that can't be found)`);
   removeRetiredCommand(path.join(cwd, '.cursor', 'commands', `${REPAIR_ALIASES_COMMAND}.md`));
+  out(`  commands/     — ${wireCursorSeedCommand(cwd)} /${SEED_COMMAND} (one-time notebook seed)`);
 }
 
 function setupOther(cwd: string, exp: Experience): void {
@@ -1092,6 +1161,45 @@ function parseClient(v: string | undefined): Client | undefined {
   return undefined;
 }
 
+/** Init's embedder answer: Enter / 1 / y / yes → install (the recommended default); 2 / n / no → off. */
+export function parseEmbedderAnswer(v: string): boolean {
+  const s = v.trim().toLowerCase();
+  return !(s === '2' || s === 'n' || s === 'no');
+}
+
+/** Machine-wide embedder flags. Off = the kill switch (also stops the recall gate's note embeddings, which need no
+ *  opt-in): a "No" that still downloaded the model on the first prompt would not mean No. */
+function setEmbedder(on: boolean): void {
+  const off = disabledFlagPath(), en = enabledFlagPath();
+  fs.mkdirSync(path.dirname(off), { recursive: true });
+  if (on) { fs.rmSync(off, { force: true }); fs.writeFileSync(en, 'enabled by `coldstart init`\n'); }
+  else { fs.writeFileSync(off, 'disabled by `coldstart init`\n'); fs.rmSync(en, { force: true }); }
+}
+
+/** The embedder line of init's status block: this repo's vectors, read from the daemon (started here if needed). */
+async function embedderStatusLine(cwd: string): Promise<string> {
+  if (embedderOff()) return 'off (turn on: `coldstart init --embedder`)';
+  if (embedderDisabled()) return 'not installed: notes only, no code-file ranking (`coldstart init --embedder`)';
+  // Registers this repo and starts the daemon: a re-init saves no new index, so nothing else would wake it.
+  await notifyEmbedder('sketches-saved', cwd, getCacheDir(cwd)).catch(() => null);
+  const root = path.resolve(cwd);
+  let st: any = null;
+  for (let i = 0; i < 10; i++) {
+    st = await embedRequest({ op: 'status' }, { connectMs: 200, budgetMs: 500 });
+    if (st?.repos?.[root]) break;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  if (!st) return 'installed · starting in the background (`coldstart embed status`)';
+  const m = st.model ?? {};
+  const model = m.status === 'downloading' && m.total
+    ? `model downloading ${Math.round((m.have ?? 0) / 1048576)}/${Math.round(m.total / 1048576)} MB`
+    : `model ${m.status ?? 'loading'}`;
+  const r = st.repos?.[root];
+  const done = !!r && r.total > 0 && r.done >= r.total;
+  const repo = r ? `this repo ${r.done}/${r.total} vectors${done ? ' (done)' : ''}` : 'this repo queued';
+  return `installed · ${model} · ${repo}${done ? '' : ' · continues in the background (`coldstart embed status`)'}`;
+}
+
 export async function runInit(): Promise<void> {
   const cwd = process.cwd();
   const argv = process.argv.slice(3); // tokens after `init`
@@ -1101,15 +1209,11 @@ export async function runInit(): Promise<void> {
   // Storage default is private (notebook gitignored); --commit-notebook opts in
   // to committing .raw so the notebook can be shared with the team.
   const commitNotebook = argv.includes('--commit-notebook');
-  // Embedder daemon opt-out is per MACHINE (one daemon serves every repo): --no-embedder writes the flag,
-  // --embedder removes it, plain init leaves it alone. (docs/embedder-daemon-design.md Decision 3)
-  if (argv.includes('--no-embedder') || argv.includes('--embedder')) {
-    const flag = disabledFlagPath();
-    const on = enabledFlagPath();
-    fs.mkdirSync(path.dirname(flag), { recursive: true });
-    if (argv.includes('--no-embedder')) { fs.writeFileSync(flag, 'disabled by `coldstart init --no-embedder`\n'); fs.rmSync(on, { force: true }); }
-    else { fs.rmSync(flag, { force: true }); fs.writeFileSync(on, 'enabled by `coldstart init --embedder`\n'); } // opt-in while unverified
-  }
+  // The embedder is per MACHINE (one daemon serves every repo). --embedder / --no-embedder decide it without asking;
+  // otherwise an interactive init asks (step 3 below); a non-interactive one leaves it as it is.
+  // (docs/embedder-daemon-design.md Decision 3)
+  let embedder: boolean | undefined =
+    argv.includes('--no-embedder') ? false : argv.includes('--embedder') ? true : undefined;
 
   out('');
   out('coldstart init');
@@ -1140,7 +1244,22 @@ export async function runInit(): Promise<void> {
     client = parseClient(await ask('Choose [1/2/3/4]: ')) ?? 'other';
   }
 
+  if (embedder === undefined && process.stdin.isTTY) {
+    const now = embedderOff() ? 'off' : embedderDisabled() ? 'not installed' : 'installed';
+    out('');
+    out(`Install the embedder? (highly recommended)  [this machine: ${now}]`);
+    out('');
+    out('  1  Yes (recommended)  — a local model (downloaded once, runs in the background) ranks notes');
+    out('                          and code files by meaning, so `kb search` can answer questions');
+    out('  2  No                 — keyword ranking only; turn it on later with `coldstart init --embedder`');
+    out('');
+    out('  Applies to every repo on this machine.');
+    out('');
+    embedder = parseEmbedderAnswer(await ask('Choose [1/2]: '));
+  }
+
   rl.close();
+  if (embedder !== undefined) setEmbedder(embedder);
   out('');
 
   switch (client) {
@@ -1156,6 +1275,7 @@ export async function runInit(): Promise<void> {
     default:
       setupOther(cwd, experience);
   }
+  out(`  surface.json  — ${writeSurface(cwd, experience)} (hooks name ${experience === 'mcp' ? 'MCP tools' : 'CLI commands'})`);
 
   // The notebook is always set up (files + git wiring). Claude and Codex hooks
   // are wired by their client setup above; Cursor/other use the explicit CLI.
@@ -1190,6 +1310,11 @@ export async function runInit(): Promise<void> {
   } else {
     out('Still indexing (large repo) — it will finish in the background.');
   }
+
+  out('');
+  out('Status');
+  out(`  Index      ${waited === 'ready' ? 'ready' : waited === 'no-keeper' ? 'not built yet (builds on the first lookup)' : 'building in the background (`coldstart status`)'}`);
+  out(`  Embedder   ${await embedderStatusLine(cwd)}`);
 
   out('');
   out(DIVIDER);

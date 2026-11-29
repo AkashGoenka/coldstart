@@ -5,7 +5,7 @@
   "publishConfig": {
     "access": "public"
   },
-  "description": "Self-maintaining codebase memory for AI coding agents: an AST index that answers which files matter, plus agent-written notes that flag themselves stale when the code changes. No embeddings, no API key. CLI + MCP.",
+  "description": "Gives AI coding agents a map of the codebase before they start digging: matching notes and files at the prompt, nudges while they work, and agent-written notes that flag themselves stale when the code changes. Runs locally, no API key. CLI + MCP.",
   "type": "module",
   "bin": {
     "coldstart": "./dist/index.js",

@@ -58,11 +58,15 @@ export async function rerankTop(index: CodebaseIndex, root: string, ranked: read
   // no embedding vote, so they sink below files that have one (a data dump is never the answer to a prose query)
   const sketched = sketchFilter(index);
   const cacheDir = o.cacheDir ?? repoCacheDir(root);
-  let vecs: Map<string, Float32Array>;
+  const vecs = new Map<string, Float32Array>();
   const keyOf = new Map<string, string>();
   try {
     for (const rel of pool) keyOf.set(rel, embedKey('file_doc', sketchText(rel, index.files.get(rel)!.symbols)));
-    vecs = openReader(vectorsDir(cacheDir), { recipe: RECIPE, dim: DIM }).get([...keyOf.values()]);
+    // a file whose symbols changed since the last embed rides on its previous vector (same path) until the daemon
+    // catches up; a new or renamed file has none and gets no embedding vote
+    const got = openReader(vectorsDir(cacheDir), { recipe: RECIPE, dim: DIM })
+      .getWithFallback([...keyOf].map(([rel, key]) => ({ key, kind: 'file' as const, id: rel })));
+    for (const [k, g] of got) vecs.set(k, g.vec);
   } catch { return null; }
   // a file sketchFilter now excludes may still have a vector from an older backfill: it gets no vote either
   const withVec = pool.filter((rel) => sketched(rel) && vecs.has(keyOf.get(rel)!));

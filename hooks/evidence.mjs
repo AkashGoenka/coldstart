@@ -38,9 +38,11 @@ import { statSync } from "node:fs";
 // either missed entirely or matched from after the colon, yielding a bogus
 // "absolute" path. Both shapes are `mustExist`-gated, so a bad guess is dropped
 // by the stat check rather than becoming false evidence.
-const BASH_PATH_RE = /(?:^|[\s"'`=(:;|])((?:[A-Za-z]:[\\/]|\.{1,2}[\\/]|[\\/])?[A-Za-z0-9_][A-Za-z0-9_.\\/-]*\.[A-Za-z0-9]{1,8})(?=$|[\s"'`):;,|>])/g;
+// A leading `.` before a name is a dot-directory (`.github/…`, `.coldstart/notebook/notes/…`): a shell read of one
+// counts like a Read-tool read of it does.
+const BASH_PATH_RE = /(?:^|[\s"'`=(:;|])((?:[A-Za-z]:[\\/]|\.{1,2}[\\/]|[\\/]|\.(?=[A-Za-z0-9_]))?[A-Za-z0-9_][A-Za-z0-9_.\\/-]*\.[A-Za-z0-9]{1,8})(?=$|[\s"'`):;,|>])/g;
 
-const TIER = { mention: 0, gs: 1, read: 2, edit: 3 };
+export const TIER = { mention: 0, gs: 1, read: 2, edit: 3 };
 
 // Verbs whose job is printing file content. Everything not listed here is a
 // mention — including grep/rg (matched LINES are not the file) and
@@ -367,26 +369,35 @@ export function extractCursorEvidence(transcriptText, root) {
     if (!Array.isArray(content)) continue;
     for (const b of content) {
       if (!b || b.type !== "tool_use") continue;
-      const inp = b.input || {};
       state.ordinal++;
-      if (b.name === "Read") {
-        commit(normRel(root, inp.path || inp.file_path), TIER.read, true);
-      } else if (b.name === "Edit" || b.name === "Write" || b.name === "MultiEdit" || b.name === "SearchReplace") {
-        // On edits mustExist stays true: Cursor supplies no results, and a
-        // Write that never landed should not anchor a note. A genuinely new
-        // file exists on disk by the time the Stop hook runs.
-        commit(normRel(root, inp.path || inp.file_path), TIER.edit, true);
-      } else if (b.name === "Shell" || b.name === "Bash") {
-        for (const c of classifyBash(String(inp.command || ""))) {
-          commit(normRel(root, c.token), c.tier, true);
-        }
-      } else if (b.name === "Grep" || b.name === "Glob") {
-        const p = inp.path ? normRel(root, inp.path) : "";
-        if (p) commit(p, TIER.mention, true); // search hits are not reads
-      }
+      for (const c of cursorToolClaims(b, root)) commit(c.rel, c.tier, c.mustExist);
     }
   }
   return evidence;
+}
+
+/**
+ * cursorToolClaims(toolUseBlock, root) → [{rel, tier, mustExist}] — what one Cursor tool_use block touched. Shared by
+ * the capture walker above and session-facts.mjs (recall's per-note facts). `rel` may be under `.coldstart/` (a note
+ * file); the capture collector drops those, session facts wants them.
+ */
+export function cursorToolClaims(b, root) {
+  const inp = b?.input || {};
+  const out = [];
+  if (b?.name === "Read") {
+    out.push({ rel: normRel(root, inp.path || inp.file_path), tier: TIER.read, mustExist: true });
+  } else if (b?.name === "Edit" || b?.name === "Write" || b?.name === "MultiEdit" || b?.name === "SearchReplace") {
+    // On edits mustExist stays true: Cursor supplies no results, and a
+    // Write that never landed should not anchor a note. A genuinely new
+    // file exists on disk by the time the Stop hook runs.
+    out.push({ rel: normRel(root, inp.path || inp.file_path), tier: TIER.edit, mustExist: true });
+  } else if (b?.name === "Shell" || b?.name === "Bash") {
+    for (const c of classifyBash(String(inp.command || ""))) out.push({ rel: normRel(root, c.token), tier: c.tier, mustExist: true });
+  } else if (b?.name === "Grep" || b?.name === "Glob") {
+    const p = inp.path ? normRel(root, inp.path) : "";
+    if (p) out.push({ rel: p, tier: TIER.mention, mustExist: true }); // search hits are not reads
+  }
+  return out.filter((c) => c.rel);
 }
 
 // Codex embeds shell invocations inside a JS tool script:
@@ -422,27 +433,7 @@ export function extractCodexEvidence(transcriptText, root) {
     if (rec.type !== "response_item") continue;
     const p = rec.payload || {};
     if (p.type === "custom_tool_call" || p.type === "function_call") {
-      const input = typeof p.input === "string" ? p.input
-        : typeof p.arguments === "string" ? p.arguments
-        : JSON.stringify(p.input ?? p.arguments ?? "");
-      const claims = [];
-      if (p.name === "apply_patch" || /^\s*\*\*\* (?:Begin Patch|Update File|Add File)/m.test(input)) {
-        for (const m of input.matchAll(/\*\*\* (?:Update|Add) File:\s*([^\n\\"]+)/g)) {
-          claims.push({ rel: normRel(root, m[1].trim()), tier: TIER.edit, mustExist: true });
-        }
-      } else {
-        const cmds = codexCmdStrings(input);
-        if (cmds.length) {
-          for (const cmd of cmds) {
-            for (const c of classifyBash(cmd)) claims.push({ rel: normRel(root, c.token), tier: c.tier, mustExist: true });
-          }
-        } else {
-          // Unknown tool: default-deny — a `coldstart gs` stays gs (explicit
-          // signature), every other path token is a mention at most.
-          for (const c of classifyBash(input)) claims.push({ rel: normRel(root, c.token), tier: c.tier === TIER.gs ? TIER.gs : TIER.mention, mustExist: true });
-        }
-      }
-      const kept = claims.filter((c) => c.rel);
+      const kept = codexToolClaims(p, root);
       if (kept.length && p.call_id) pending.set(p.call_id, kept);
     } else if (p.type === "custom_tool_call_output" || p.type === "function_call_output") {
       const claims = pending.get(p.call_id);
@@ -453,6 +444,35 @@ export function extractCodexEvidence(transcriptText, root) {
     }
   }
   return evidence;
+}
+
+/**
+ * codexToolClaims(payload, root) → [{rel, tier, mustExist}] — what one Codex custom_tool_call / function_call payload
+ * touched. Shared by the capture walker above and session-facts.mjs (recall's per-note facts); like
+ * cursorToolClaims, `rel` may be under `.coldstart/`.
+ */
+export function codexToolClaims(p, root) {
+  const input = typeof p.input === "string" ? p.input
+    : typeof p.arguments === "string" ? p.arguments
+    : JSON.stringify(p.input ?? p.arguments ?? "");
+  const claims = [];
+  if (p.name === "apply_patch" || /^\s*\*\*\* (?:Begin Patch|Update File|Add File)/m.test(input)) {
+    for (const m of input.matchAll(/\*\*\* (?:Update|Add) File:\s*([^\n\\"]+)/g)) {
+      claims.push({ rel: normRel(root, m[1].trim()), tier: TIER.edit, mustExist: true });
+    }
+  } else {
+    const cmds = codexCmdStrings(input);
+    if (cmds.length) {
+      for (const cmd of cmds) {
+        for (const c of classifyBash(cmd)) claims.push({ rel: normRel(root, c.token), tier: c.tier, mustExist: true });
+      }
+    } else {
+      // Unknown tool: default-deny — a `coldstart gs` stays gs (explicit
+      // signature), every other path token is a mention at most.
+      for (const c of classifyBash(input)) claims.push({ rel: normRel(root, c.token), tier: c.tier === TIER.gs ? TIER.gs : TIER.mention, mustExist: true });
+    }
+  }
+  return claims.filter((c) => c.rel);
 }
 
 /** Files eligible for the capture worklist: actual content contact only. */

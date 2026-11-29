@@ -28,7 +28,7 @@ import { loadAll, notebookExists } from '../kb/store.js';
 import { NOTES_REL } from '../kb/raw-log.js';
 import { stampAnchors } from '../kb/freshness.js';
 import { isVendorOrMinified } from '../indexer/vendor.js';
-import { applyOrder, queryShape, rerankTop, W_PROMPT, W_PROSE } from '../embedder/rerank.js';
+import { applyOrder, queryShape, rerankTop, W_PROMPT, W_PROSE, type RerankResult } from '../embedder/rerank.js';
 
 /**
  * Candidate search is portable by design — no hard dependency on any external
@@ -633,18 +633,31 @@ export interface FindOpts {
   rerankBudgetMs?: number;
 }
 
-export async function buildRichPage(index: CodebaseIndex, root: string, rawQuery: string, asData = false, via = false, opts: FindOpts = {}): Promise<string> {
+/** find's ranking, without the page: lexical score + optional embedding re-rank. Shared by `find` (buildRichPage)
+ *  and the retrieval engine (src/retrieve/), so both rank files with exactly the same code. */
+export interface FileRanking {
+  terms: string[];
+  coverage: Map<string, Set<string>>;
+  df: Map<string, number>;
+  nFiles: number;
+  lterms: string[];
+  flterms: string[];
+  rareTerms: string[];
+  idf: (t: string) => number;
+  score: (rel: string) => number;
+  ranked: [string, Set<string>][];
+  rr: RerankResult | null;
+  rerankW: number;
+}
+
+export async function rankFiles(index: CodebaseIndex, root: string, rawQuery: string, opts: FindOpts = {}): Promise<FileRanking | { empty: 'no-terms' | 'no-match'; terms: string[] }> {
   const terms = parseTerms(rawQuery);
-  if (terms.length === 0) {
-    return 'find: no usable terms. Pass the salient identifiers from the task, e.g. `coldstart find ResourceInstance principaluser editable`.';
-  }
+  if (terms.length === 0) return { empty: 'no-terms', terms };
 
   // 1. grep-recall: term → indexed files, accumulate distinct-term coverage.
   const coverage = await collectCoverage(index, root, terms);
 
-  if (coverage.size === 0) {
-    return `find: no indexed file contains any of [${terms.join(', ')}].\nThese identifiers may not exist in the repo, or be in excluded/binary files. Reformulate, or grep directly.`;
-  }
+  if (coverage.size === 0) return { empty: 'no-match', terms };
 
   const df = docFreq(coverage, terms);
   const nFiles = index.files.size;
@@ -700,6 +713,17 @@ export async function buildRichPage(index: CodebaseIndex, root: string, rawQuery
       })
     : null;
   if (rr) ranked = applyOrder(ranked, ([rel]) => rel, rr.order);
+  return { terms, coverage, df, nFiles, lterms, flterms, rareTerms, idf, score, ranked, rr, rerankW };
+}
+
+export async function buildRichPage(index: CodebaseIndex, root: string, rawQuery: string, asData = false, via = false, opts: FindOpts = {}): Promise<string> {
+  const fr = await rankFiles(index, root, rawQuery, opts);
+  if ('empty' in fr) {
+    return fr.empty === 'no-terms'
+      ? 'find: no usable terms. Pass the salient identifiers from the task, e.g. `coldstart find ResourceInstance principaluser editable`.'
+      : `find: no indexed file contains any of [${fr.terms.join(', ')}].\nThese identifiers may not exist in the repo, or be in excluded/binary files. Reformulate, or grep directly.`;
+  }
+  const { terms, coverage, df, nFiles, lterms, flterms, rareTerms, idf, score, ranked, rr, rerankW } = fr;
 
   // Per-file MATCH EVIDENCE, as a short plain-English sentence — what the file actually does with the
   // query terms, strongest signal first: declares a symbol of that name > the term is in its path >
@@ -757,7 +781,7 @@ export async function buildRichPage(index: CodebaseIndex, root: string, rawQuery
       const defsDisc = defines.filter((t) => discSet.has(t.toLowerCase()));
       return { path: rel, score: +score(rel).toFixed(4), coverage: coverage.get(rel)!.size,
                defines, inPath, definesDiscriminating: defsDisc,
-               // the page drops vendored/minified bundles outright; JSON consumers (file-inject) need the same verdict
+               // the page drops vendored/minified bundles outright; JSON consumers need the same verdict
                vendor: isVendorOrMinified(rel, file) };
     });
     return JSON.stringify({

@@ -17,6 +17,7 @@
  * plumbing (the `.coldstart/` gitignore line + the merge=union gitattribute).
  */
 
+import { SURFACE_FILE } from '../hooks/surface.mjs';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
@@ -30,6 +31,7 @@ import {
   CAPTURE_COMMAND,
   REPAIR_COMMAND,
   REPAIR_ALIASES_COMMAND,
+  SEED_COMMAND,
   stripCodexColdstartTable,
 } from './init.js';
 
@@ -261,6 +263,7 @@ export async function runUnwire(): Promise<void> {
   out('coldstart unwire');
   out(DIVIDER);
   out(`  Removing coldstart-owned wiring from ${cwd}`);
+  out(`  surface.json    — ${label(removeFile(path.join(cwd, SURFACE_FILE)))} (which surface the hooks name)`);
   out('');
 
   // Claude Code
@@ -277,6 +280,8 @@ export async function runUnwire(): Promise<void> {
     path.join(cwd, '.claude', 'commands', `${REPAIR_COMMAND}.md`)))} /${REPAIR_COMMAND} command`);
   out(`    commands/     — ${label(removeFile(
     path.join(cwd, '.claude', 'commands', `${REPAIR_ALIASES_COMMAND}.md`)))} /${REPAIR_ALIASES_COMMAND} command`);
+  out(`    skills/       — ${label(removeFile(
+    path.join(cwd, '.claude', 'skills', SEED_COMMAND, 'SKILL.md')))} /${SEED_COMMAND} skill`);
 
   // Codex
   out('  Codex');
@@ -290,7 +295,8 @@ export async function runUnwire(): Promise<void> {
     path.join(cwd, '.agents', 'skills', REPAIR_COMMAND, 'SKILL.md')))} $${REPAIR_COMMAND} skill`);
   out(`    .agents/skills — ${label(removeFile(
     path.join(cwd, '.agents', 'skills', REPAIR_ALIASES_COMMAND, 'SKILL.md')))} $${REPAIR_ALIASES_COMMAND} skill`);
-
+  out(`    .agents/skills — ${label(removeFile(
+    path.join(cwd, '.agents', 'skills', SEED_COMMAND, 'SKILL.md')))} $${SEED_COMMAND} skill`);
   // Cursor
   out('  Cursor');
   out(`    coldstart.mdc — ${label(removeFile(path.join(cwd, '.cursor', 'rules', 'coldstart.mdc')))}`);
@@ -303,7 +309,8 @@ export async function runUnwire(): Promise<void> {
     path.join(cwd, '.cursor', 'commands', `${REPAIR_COMMAND}.md`)))} /${REPAIR_COMMAND} command`);
   out(`    commands/     — ${label(removeFile(
     path.join(cwd, '.cursor', 'commands', `${REPAIR_ALIASES_COMMAND}.md`)))} /${REPAIR_ALIASES_COMMAND} command`);
-
+  out(`    commands/     — ${label(removeFile(
+    path.join(cwd, '.cursor', 'commands', `${SEED_COMMAND}.md`)))} /${SEED_COMMAND} command`);
   // Notebook
   out('  Notebook');
   if (purge) {
@@ -325,12 +332,15 @@ export async function runUnwire(): Promise<void> {
     path.join(cwd, '.agents', 'skills', CAPTURE_COMMAND),
     path.join(cwd, '.agents', 'skills', REPAIR_COMMAND),
     path.join(cwd, '.agents', 'skills', REPAIR_ALIASES_COMMAND),
+    path.join(cwd, '.agents', 'skills', SEED_COMMAND),
     path.join(cwd, '.agents', 'skills'),
     path.join(cwd, '.agents'),
     path.join(cwd, '.cursor', 'rules'),
     path.join(cwd, '.cursor', 'commands'),
     path.join(cwd, '.cursor'),
     path.join(cwd, '.claude', 'commands'),
+    path.join(cwd, '.claude', 'skills', SEED_COMMAND),
+    path.join(cwd, '.claude', 'skills'),
     path.join(cwd, '.claude'),
     path.join(cwd, '.codex'),
   );

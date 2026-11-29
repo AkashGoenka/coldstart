@@ -40,7 +40,7 @@ How to run (ONE Bash block, ONE call — author every note as a JSON array):
   cat > /tmp/notes.json <<'SPEC'
   [ { ...note 1... }, { ...note 2... } ]
 SPEC
-  node <cli> kb write /tmp/notes.json --root <root> --session <sid> --force
+  node <cli> kb write /tmp/notes.json --root <root> --session <sid>
 A single object still works for a one-off. Order the array flows-first so the
 file notes that reference them can resolve. The whole array is written in one
 pass: well-formed notes land, malformed ones are reported together, and the

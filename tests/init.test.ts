@@ -24,6 +24,11 @@ import {
   wireClaudeCommand,
   wireCursorCommand,
   wireCodexSkill,
+  SEED_COMMAND,
+  seedNotesBody,
+  wireClaudeSeedSkill,
+  wireCodexSeedSkill,
+  wireCursorSeedCommand,
 } from '../src/init.js';
 import { repairWorklist } from '../src/kb/repair.js';
 
@@ -548,6 +553,55 @@ describe('/repair-notes command', () => {
   });
 });
 
+describe('user commands stay out of the agent\'s context', () => {
+  let tempDir: string;
+  beforeEach(() => { tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coldstart-dmi-')); });
+  afterEach(() => { fs.rmSync(tempDir, { recursive: true, force: true }); });
+
+  it('Claude capture + repair commands are user-only (disable-model-invocation)', () => {
+    for (const cmd of Object.values(USER_COMMANDS)) {
+      wireClaudeCommand(tempDir, cmd);
+      const body = fs.readFileSync(path.join(tempDir, '.claude', 'commands', `${cmd.name}.md`), 'utf8');
+      expect(body.split('---')[1]).toContain('disable-model-invocation: true');
+    }
+  });
+});
+
+describe('seed-notes skill', () => {
+  let tempDir: string;
+  beforeEach(() => { tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coldstart-seed-')); });
+  afterEach(() => { fs.rmSync(tempDir, { recursive: true, force: true }); });
+
+  it('ships the full seed prompt as a model-invocable Claude Code skill', () => {
+    const file = path.join(tempDir, '.claude', 'skills', SEED_COMMAND, 'SKILL.md');
+    expect(wireClaudeSeedSkill(tempDir)).toBe('created');
+    const body = fs.readFileSync(file, 'utf8');
+    const front = body.split('---')[1];
+    expect(front).toContain(`name: ${SEED_COMMAND}`);
+    expect(front).toMatch(/description: .*explicitly asks/);
+    // The agent may invoke it (USER choice), so it must stay listed.
+    expect(front).not.toContain('disable-model-invocation');
+    expect(body).toContain(seedNotesBody());
+    expect(body).toContain('<contract>');
+    expect(body).toContain('## Stage 5: claim audit');
+    expect(body).toContain('wait for a yes');
+    // The paste-instructions header of docs/seed-prompt.md is not shipped.
+    expect(body).not.toContain('Paste everything below');
+    expect(wireClaudeSeedSkill(tempDir)).toBe('updated');
+  });
+
+  it('also ships to Codex (model-invocable skill) and Cursor (command)', () => {
+    const codex = path.join(tempDir, '.agents', 'skills', SEED_COMMAND, 'SKILL.md');
+    const cursor = path.join(tempDir, '.cursor', 'commands', `${SEED_COMMAND}.md`);
+    expect(wireCodexSeedSkill(tempDir)).toBe('created');
+    expect(wireCursorSeedCommand(tempDir)).toBe('created');
+    const codexFront = fs.readFileSync(codex, 'utf8').split('---')[1];
+    expect(codexFront).toContain(`name: ${SEED_COMMAND}`);
+    expect(codexFront).toMatch(/description: .*explicitly asks/);
+    for (const p of [codex, cursor]) expect(fs.readFileSync(p, 'utf8')).toContain(seedNotesBody());
+  });
+});
+
 /** /repair-aliases is RETIRED (notes carry no search aliases). init no longer
  *  wires it, and deletes the files an older version wrote. */
 describe('/repair-aliases command (retired)', () => {
@@ -572,5 +626,13 @@ describe('/repair-aliases command (retired)', () => {
     expect(fs.existsSync(path.dirname(files().codex))).toBe(false);
     expect(fs.existsSync(path.join(tempDir, '.claude', 'commands'))).toBe(true);
     expect(() => removeRetiredCommand(files().claude)).not.toThrow();
+  });
+});
+
+describe('init embedder question', () => {
+  it('Enter / 1 / yes install (the recommended default); 2 / n / no turn it off', async () => {
+    const { parseEmbedderAnswer } = await import('../src/init.js');
+    for (const a of ['', '1', 'y', 'yes', ' YES ', 'anything else']) expect(parseEmbedderAnswer(a)).toBe(true);
+    for (const a of ['2', 'n', 'no', ' No ']) expect(parseEmbedderAnswer(a)).toBe(false);
   });
 });

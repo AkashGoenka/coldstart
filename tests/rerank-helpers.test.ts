@@ -1,32 +1,9 @@
-/** Prompt-time file injection (hooks/file-inject.mjs) skip rules + find re-rank helpers (src/embedder/rerank.ts). */
+/** find re-rank helpers (src/embedder/rerank.ts). Prompt-time file pointers moved to src/retrieve/recall.ts (tests/session-facts.test.ts). */
 import { describe, it, expect, afterEach } from 'vitest';
-// @ts-ignore — plain ESM hook module
-import { injectSkipReason, MAX_TERMS } from '../hooks/file-inject.mjs';
 import { queryShape, applyOrder, rerankTop } from '../src/embedder/rerank.js';
 
 const saved = process.env.COLDSTART_EMBEDDER;
 afterEach(() => { process.env.COLDSTART_EMBEDDER = saved; });
-
-describe('file injection skip rules', () => {
-  it('silent without the embedder opt-in (vitest default COLDSTART_EMBEDDER=0)', () => {
-    process.env.COLDSTART_EMBEDDER = '0';
-    expect(injectSkipReason('Why does the recall gate stay silent when the daemon is cold?')).toBe('embedder-off');
-  });
-  it('opted in: approvals and slash commands skip, a task goes', () => {
-    process.env.COLDSTART_EMBEDDER = '1';
-    expect(injectSkipReason('go ahead')).toBe('few-terms');
-    expect(injectSkipReason('yes')).toBe('few-terms');
-    expect(injectSkipReason('   ')).toBe('empty');
-    expect(injectSkipReason('/capture-notes')).toBe('slash-command');
-    expect(injectSkipReason('/plugin:cmd arg')).toBe('slash-command');
-    expect(injectSkipReason('/Users/x/src/fooBar.ts is broken in parseQuery')).toBeNull(); // a path, not a command
-    expect(injectSkipReason('Why does the recall gate stay silent when the embedder daemon is cold?')).toBeNull();
-  });
-});
-
-describe('file injection term cap', () => {
-  it('MAX_TERMS bounds a huge paste (B3)', () => { expect(MAX_TERMS).toBeLessThanOrEqual(40); });
-});
 
 describe('find re-rank helpers', () => {
   it('queryShape: the pilot rule (≥ 40% identifier-like tokens → id)', () => {

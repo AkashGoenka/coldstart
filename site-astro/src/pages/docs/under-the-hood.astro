@@ -102,9 +102,10 @@ const techArticleJsonLd = {
     </section>
 
     <section id="semantics" class="doc-sec">
-      <h2>Bring your own semantics</h2>
-      <p>coldstart has no embeddings, no generated summaries, no semantic layer computed at index time — <b>on purpose. The semantic layer is the agent.</b> The index keeps what's cheap to keep exact — paths, symbols, exports, the import/call graph — and returns why each file ranked. The notebook applies the same rule to memory: it stores and freshness-checks the meaning agents author, and computes none of its own.</p>
-      <div class="callout"><span class="ct">Read the argument</span>The full case is in <b>PHILOSOPHY.md</b> on <a href="https://github.com/AkashGoenka/coldstart">GitHub</a>, or see how this plays out against <a href="/vs/vector-rag/">vector RAG specifically</a>.</div>
+      <h2>Where meaning comes from</h2>
+      <p>coldstart generates no summaries and computes no meaning of its own at index time. The index keeps what's cheap to keep exact — paths, symbols, exports, the import/call graph — and returns why each file ranked. Meaning is written by agents, as notes, and the notebook stores and freshness-checks it.</p>
+      <p>The optional local embedding model (offered by <code>coldstart init</code>) only ranks. It ranks notes by meaning, and re-orders the top of <code>find</code>'s file list when a question is phrased in words, using one line per file: its path and the names it declares. It never reads file bodies, never adds a file the exact pass didn't find, and stays out of identifier queries. Turned off, everything falls back to keyword matching with the same output.</p>
+      <div class="callout"><span class="ct">Read the argument</span>See how this plays out against <a href="/vs/vector-rag/">vector RAG specifically</a>, or the <a href="/blog/why-coldstart-makes-zero-llm-calls/">post on why coldstart makes zero LLM calls</a>.</div>
     </section>
 
     <section id="languages" class="doc-sec">

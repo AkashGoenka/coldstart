@@ -32,6 +32,8 @@ import { KB_RAW_VERSION } from './raw-log.js';
 import { kbView } from './view.js';
 import { notifyEmbedder, repoCacheDir } from '../../hooks/embed-client.mjs';
 import { VIEW_TEMPLATE } from './view-template.js';
+import { kbAsk, renderAskPage } from './ask.js';
+import { getIndex, type BuildFn } from '../cli.js';
 
 function err(...args: unknown[]): void {
   process.stderr.write(args.join(' ') + '\n');
@@ -61,7 +63,7 @@ interface KbFlags {
   /** --seen a,b,c — note ids already injected this session (hook dedup). */
   seen?: string[];
   /** --ids a,b,c — render exactly these notes, in order (the recall gate
-   *  picked them; hooks/recall-gate.mjs). Skips BM25 ranking + margin gate. */
+   *  picked them; hooks/session-facts.mjs). Skips BM25 ranking + margin gate. */
   ids?: string[];
 }
 
@@ -112,18 +114,21 @@ const USAGE = `usage: coldstart kb <verb>
   init                create the notebook skeleton in this repo
   migrate             verify the .raw format version`;
 
-export async function runKb(argv: string[]): Promise<number> {
+export async function runKb(argv: string[], buildIndex?: BuildFn): Promise<number> {
   const verb = argv[0];
   const { positional, flags } = parseKbArgs(argv.slice(1));
   const root = flags.root;
 
   switch (verb) {
-    case 'search': return cmdSearch(positional, flags);
+    case 'search': return cmdSearch(positional, flags, buildIndex);
     case 'lookup': return cmdLookup(positional, flags);
     case 'write': {
       const rc = await cmdWrite(positional, flags);
-      // notes changed → the embedder daemon re-diffs this repo's note vectors (no-op when the embedder is off)
-      if (positional[0]) await notifyEmbedder('notes-changed', root, repoCacheDir(root)).catch(() => {});
+      // notes changed → the embedder daemon re-diffs this repo's note vectors. optIn: false — note vectors need no
+      // opt-in (the recall hook ranks by them on every prompt); with the default the ping was dropped on every
+      // machine without `init --embedder`, so a written note waited for the next prompt to be noticed (2026-11-29:
+      // 5 notes written 12:12 UTC, first reconcile 16:37). Only an explicit off (COLDSTART_EMBEDDER=0) skips it.
+      if (positional[0]) await pingNotesChanged(root);
       return rc;
     }
     case 'status': return cmdStatus(flags);
@@ -160,6 +165,7 @@ export async function runKb(argv: string[]): Promise<number> {
     case 'render': {
       if (!requireNotebook(root)) return 2;
       const ids = renderIds(root, flags.id ? [flags.id] : undefined);
+      if (ids.length) await pingNotesChanged(root); // a re-render can change the note text the vector is keyed on
       out(`kb render: ${ids.length} note${ids.length === 1 ? '' : 's'} rendered`);
       return 0;
     }
@@ -189,15 +195,42 @@ export async function runKb(argv: string[]): Promise<number> {
   }
 }
 
+/** Note text changed → tell the embedder daemon (spawning it if absent). Never throws, never needs the opt-in. */
+export async function pingNotesChanged(root: string): Promise<void> {
+  await notifyEmbedder('notes-changed', root, repoCacheDir(root), {}, { optIn: false }).catch(() => {});
+}
+
 function requireNotebook(root: string): boolean {
   if (notebookExists(root)) return true;
   err(`[coldstart kb] no notebook at ${notebookDir(root)} — run \`coldstart kb init\` first`);
   return false;
 }
 
-async function cmdSearch(words: string[], flags: KbFlags): Promise<number> {
+async function cmdSearch(words: string[], flags: KbFlags, buildIndex?: BuildFn): Promise<number> {
   const query = words.join(' ').trim();
-  if (!query) { err('usage: coldstart kb search <words...> — plain task words work; so do symbols and file names'); return 1; }
+  if (!query) { err('usage: coldstart kb search "<question>" — what you want to know, in plain words, plus the names you know'); return 1; }
+
+  // Agent-facing search (not the hook, not the gate's --ids): notes AND code files for a question (src/kb/ask.ts).
+  // This is the one kb reader that loads the code index: files can't be ranked without it. It READS the keeper's
+  // cache like find does (readers never build); --no-index keeps the old notes-only page.
+  if (!flags.hook && !flags.ids?.length && !flags.noIndex && buildIndex) {
+    await ensureKeeper(flags.root);
+    const notesIndex = notebookExists(flags.root) ? loadKbNotesIndex(flags.root) : null;
+    const index = await getIndex(flags.root, undefined, buildIndex, 'find');
+    const a = await kbAsk(flags.root, index, query, {
+      notesIndex, maxNotes: flags.max, excludeIds: flags.seen?.length ? new Set(flags.seen) : undefined,
+    });
+    for (const w of a.notes?.warnings ?? []) err(`[coldstart kb] ${w}`);
+    if (flags.json) {
+      out(JSON.stringify({
+        query, ms: a.ms, state: a.state,
+        notes: (a.notes?.hits ?? []).map((h) => ({ id: h.note.id, type: h.note.type, title: h.note.title, path: `.coldstart/notebook/notes/${h.note.id}.md`, anchors: h.stamped })),
+        files: a.files,
+      }, null, 2));
+    } else out(renderAskPage(a));
+    return 0;
+  }
+
   if (!notebookExists(flags.root)) {
     // Empty KB → no tax: tell the agent to go straight to find.
     out(`No notebook in this repo yet. Use \`coldstart find\` as usual.`);

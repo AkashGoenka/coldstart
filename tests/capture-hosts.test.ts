@@ -280,3 +280,32 @@ describe('checklist override spike (.coldstart/checklist.md)', () => {
     expect(p).toContain('file-single is the DEFAULT');
   });
 });
+
+// The write step names what THIS repo's agent can call (hooks/surface.mjs), and never passes --force: the duplicate
+// gate stays on (a 2026-07 validation run turned it off and left it off).
+describe('capture write step follows the surface', () => {
+  const entries = [{ path: 'src/a.py', tier: 'edited ×1', notes: [], noConsumers: false }];
+  it('CLI repo: shell kb write, no --force', () => {
+    const p = buildCapturePayload({ root, cli: '/cli.js', sid: 'sess1', aid: 'main', entries, envelope: 'inject' });
+    expect(p).toContain('node "/cli.js" kb write /tmp/notes.json --root "' + root + '" --session sess1 --agent main');
+    expect(p).toContain('kb flow-decision --decision none');
+    expect(p).not.toContain('--force');
+    expect(p).not.toContain('{{');
+    const md = fs.readFileSync(path.join(root, '.coldstart', 'notebook', '.worklist-sess1-main.md'), 'utf8');
+    expect(md).toContain('kb write /tmp/notes.json');
+    expect(md).not.toContain('--force');
+  });
+  it('MCP repo: the kb_write tool with specs/session/agent and decision fields, no shell command', () => {
+    fs.mkdirSync(path.join(root, '.coldstart'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.coldstart', 'surface.json'), '{"experience":"mcp"}');
+    const p = buildCapturePayload({ root, cli: '/cli.js', sid: 'sess1', aid: 'main', entries, envelope: 'inject' });
+    expect(p).toContain('Call the `kb_write` tool ONCE');
+    expect(p).toContain('session: "sess1", agent: "main"');
+    expect(p).toContain('decision: "<none|new|update>"');
+    expect(p).not.toContain('node "/cli.js" kb write');
+    expect(p).not.toContain('kb flow-decision');
+    expect(p).not.toContain('{{');
+    const md = fs.readFileSync(path.join(root, '.coldstart', 'notebook', '.worklist-sess1-main.md'), 'utf8');
+    expect(md).toContain('the `kb_write` tool');
+  });
+});

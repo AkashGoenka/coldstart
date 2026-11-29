@@ -19,7 +19,7 @@ import { handleGetStructure } from './server/tools.js';
 import { ensureKeeper, waitForKeeperCache, waitForCacheHead } from './keeper.js';
 import type { CodebaseIndex } from './types.js';
 
-type BuildFn = (
+export type BuildFn = (
   rootDir: string,
   excludes: string[],
   includes: string[],

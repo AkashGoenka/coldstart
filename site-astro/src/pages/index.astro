@@ -13,8 +13,8 @@ const softwareAppJsonLd = {
   name: 'coldstart',
   applicationCategory: 'DeveloperApplication',
   operatingSystem: 'Node.js 18+',
-  description: 'Persistent, self-maintaining memory and codebase navigation for AI coding agents. A fast static index over paths, symbols, exports, and the import/call graph, plus durable agent-written notes kept honest by the index. No embeddings, no API key.',
-  keywords: 'codebase search, code search, codebase navigation, AI coding agent, agent memory, persistent memory, session memory, codebase memory, code context, Claude Code, Codex, Cursor, MCP server, code index, tree-sitter, ripgrep, notebook for agents, no embeddings',
+  description: 'Persistent, self-maintaining memory and codebase navigation for AI coding agents. A fast static index over paths, symbols, exports, and the import/call graph, plus durable agent-written notes kept honest by the index. Runs locally, no API key, no LLM calls.',
+  keywords: 'codebase search, code search, codebase navigation, AI coding agent, agent memory, persistent memory, session memory, codebase memory, code context, Claude Code, Codex, Cursor, MCP server, code index, tree-sitter, ripgrep, notebook for agents, local embedding model',
   url: 'https://coldstartmcp.dev/',
   downloadUrl: 'https://www.npmjs.com/package/@cstart/coldstart',
   codeRepository: 'https://github.com/AkashGoenka/coldstart',
@@ -26,11 +26,11 @@ const softwareAppJsonLd = {
 const faqs = [
   {
     q: 'Does coldstart use embeddings?',
-    a: 'No. coldstart is a fast static index over file paths, symbol names, exports, and the import/call graph, plus a ripgrep-backed reference scan. There is no vector database and no semantic embedding step — results are ranked from concrete lexical and structural evidence, so the index is small, instant to query, and never goes stale against your code.',
+    a: 'Optionally, and narrowly. The index is exact: file paths, symbol names, exports, the import/call graph, and a ripgrep-backed reference scan, patched as you edit. If you install the local embedding model at init, it ranks notebook notes by meaning and re-orders file results for questions phrased in words. It embeds one line per file (the path and the names the file declares), never the code itself, and it stays out of queries that name an identifier. It runs on your machine, with no vector database and no API key; without it, coldstart falls back to keyword matching.',
   },
   {
     q: 'Do I need an API key or a paid model?',
-    a: 'No API key. coldstart calls no external service and runs fully offline. It adds a navigation and memory layer for whatever coding agent you already use, so it runs on the model you already pay for rather than billing any tokens of its own.',
+    a: 'No API key. coldstart calls no external service and makes no LLM calls; the optional embedding model is downloaded once and then runs on your machine. It adds a navigation and memory layer for whatever coding agent you already use, so it runs on the model you already pay for rather than billing any tokens of its own.',
   },
   {
     q: 'Does coldstart work with Claude Code, Cursor, and Codex?',
@@ -67,11 +67,11 @@ const faqJsonLd = {
 <head>
   <Head
     title="Codebase Memory for AI Coding Agents | coldstart"
-    description="coldstart is codebase memory for AI coding agents — a notebook the agent writes itself, so what one session figures out the next already knows, plus a fast static index to find the right file without wasted reads. No embeddings, no API key — it runs on the model you already pay for."
-    keywords="AI coding agent, codebase navigation, code search, agent memory, persistent memory, codebase memory, session memory, notebook, Claude Code, Codex, Cursor, MCP, no embeddings, ripgrep, tree-sitter"
+    description="coldstart is codebase memory for AI coding agents — a notebook the agent writes itself, so what one session figures out the next already knows, plus a fast static index to find the right file without wasted reads. Runs locally, no API key — it runs on the model you already pay for."
+    keywords="AI coding agent, codebase navigation, code search, agent memory, persistent memory, codebase memory, session memory, notebook, Claude Code, Codex, Cursor, MCP, local embedding model, ripgrep, tree-sitter"
     canonicalPath="/"
-    ogDescription="Codebase memory for AI coding agents — a notebook the agent writes itself, plus a fast index to find the right file without wasted reads. No embeddings, no API key — it runs on the model you already pay for."
-    twitterDescription="Codebase memory for AI coding agents — a notebook the agent writes itself, plus a fast index to find the right file without wasted reads. No embeddings, no API key."
+    ogDescription="Codebase memory for AI coding agents — a notebook the agent writes itself, plus a fast index to find the right file without wasted reads. Runs locally, no API key — it runs on the model you already pay for."
+    twitterDescription="Codebase memory for AI coding agents — a notebook the agent writes itself, plus a fast index to find the right file without wasted reads. Runs locally, no API key."
   />
   <script type="application/ld+json" set:html={JSON.stringify(softwareAppJsonLd)} />
   <script type="application/ld+json" set:html={JSON.stringify(faqJsonLd)} />
@@ -87,9 +87,9 @@ const faqJsonLd = {
 <!-- ===================== HERO ===================== -->
 <header class="hero" id="install">
   <div class="wrap hero-in">
-    <div class="kicker">Codebase memory — what your agents learned, kept for the next session</div>
+    <div class="kicker">Orientation for coding agents, from the first prompt</div>
     <h1 class="title">Your agent relearns your codebase<br>from <span class="cold">scratch</span> — every<br>session.</h1>
-    <p class="hero-sub">coldstart gives it <b>persistent memory of your codebase</b> — a notebook it writes itself, so what one session figures out, the next already knows — plus an exact index to <b>find the right file without three wrong reads</b>. No embeddings, no API key: it runs on the model you already pay for.</p>
+    <p class="hero-sub">coldstart gives it <b>a map before it starts digging</b>: the notes and files that matter, put in front of it the moment you type a prompt, plus nudges when it starts going in circles. The map is <b>written by the agents themselves</b> and checked against the code, so it gets better with every task. No API key, no LLM calls.</p>
 
     <div class="term install-term">
       <div class="term-bar"><span class="term-title">your-project</span><button type="button" class="copy-btn" id="copy-install" data-copy="npm install -g @cstart/coldstart&#10;coldstart init" aria-label="Copy install commands">Copy</button></div>
@@ -100,6 +100,8 @@ const faqJsonLd = {
 <span class="l"><span class="p-prompt">$</span> <span class="p-cmd">coldstart init</span>   <span class="p-dim"># coldstart.md + client wiring + notebook + hooks</span></span>
 <span class="gap"></span>
 <span class="l"><span class="p-hit">✓</span> <span class="p-dim">index warming in the background — your first lookup is instant.</span></span>
+<span class="gap"></span>
+<span class="l"><span class="p-prompt">›</span> <span class="p-cmd">/seed-notes</span>   <span class="p-dim"># in your agent: notes from the first question</span></span>
       </div>
     </div>
 
@@ -108,7 +110,7 @@ const faqJsonLd = {
       <a class="btn btn-ghost" href="/live/">See it live</a>
       <a class="btn btn-ghost" href="/blog/">Read the blog</a>
     </div>
-    <p class="meta-line">MIT · Node 18+ · runs offline · no embeddings, no API key</p>
+    <p class="meta-line">MIT · Node 18+ · runs locally · no API key · no LLM calls</p>
   </div>
 </header>
 
@@ -176,7 +178,7 @@ const faqJsonLd = {
     <div class="rise">
       <div class="eyebrow">The index · exact, offline, instant</div>
       <h2>Memory compounds over time.<br>Navigation pays off on the first lookup.</h2>
-      <p class="lead">No embeddings — just paths, symbols, and the import/call graph, patched in the background as you type. Two cheap lookups instead of three wrong reads.</p>
+      <p class="lead">Paths, symbols, and the import/call graph, exact and patched in the background as you type. Two cheap lookups instead of three wrong reads.</p>
     </div>
     <div class="flow-figure rise">
       <svg class="flow-svg" viewBox="0 0 900 190" role="img" aria-labelledby="flowTitle">
@@ -238,9 +240,9 @@ const faqJsonLd = {
 <section id="philosophy" class="phil">
   <div class="wrap">
     <div class="rise">
-      <div class="eyebrow">Bring your own semantics</div>
-      <h2>No embeddings. On purpose.</h2>
-      <p class="lead">Every consumer is already a frontier model — the best semantic reasoner available. coldstart keeps what's cheap to keep exact — names, imports, calls — and leaves meaning to the reasoner holding the task. No vector store to go stale, no API key, no second bill.</p>
+      <div class="eyebrow">Meaning is written, not guessed</div>
+      <h2>Exact first. The model only orders.</h2>
+      <p class="lead">coldstart keeps what's cheap to keep exact (names, imports, calls) and leaves meaning to the agents that write the notes. A small model on your machine ranks those notes by meaning and re-orders file results for questions phrased in words. It never reads your code, never writes a summary, and stays out of queries that name an identifier. No LLM calls, no API key, no second bill.</p>
     </div>
   </div>
 </section>

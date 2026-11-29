@@ -77,10 +77,12 @@ function writtenIds(root, sid, since) {
  * Ids already in this session's context: shown since the last compaction
  * (within the TTL) plus written since the last compaction. `root` is the repo
  * root (for capture.jsonl); `log` is optional (each host has its own).
- * Returns { ids, since } — pass `since` back to writeSeen.
+ * Returns { ids, since, recall } — pass `since` and `recall` back to writeSeen.
+ * `recall` is the decision matrix's own per-session memory (src/retrieve/recall.ts): prompts since the last
+ * compaction, the last prompts' key terms, notes already hinted. resetSeen (compaction) clears it with the ids.
  */
 export function readSeen(sid, root, log) {
-  if (!sid) return { ids: [], since: 0 };
+  if (!sid) return { ids: [], since: 0, recall: undefined };
   try {
     const st = readState(sid);
     const since = Number(st?.since) || 0;
@@ -88,17 +90,19 @@ export function readSeen(sid, root, log) {
     const shown = live ? st.ids : [];
     const written = writtenIds(root, sid, since);
     if (written.length) log?.(`seen: ${written.length} note(s) written this session`);
-    return { ids: [...new Set([...shown, ...written])], since };
-  } catch { return { ids: [], since: 0 }; }
+    const recall = live && st.recall && typeof st.recall === "object" ? st.recall : undefined;
+    return { ids: [...new Set([...shown, ...written])], since, recall };
+  } catch { return { ids: [], since: 0, recall: undefined }; }
 }
 
-export function writeSeen(sid, ids, since = 0) {
+export function writeSeen(sid, ids, since = 0, recall = undefined) {
   if (!sid) return;
   try {
     writeFileSync(seenPath(sid), JSON.stringify({
       ids: [...new Set(ids)].slice(-200), // bounded; a session never shows this many
       since,
       ts: Date.now(),
+      ...(recall ? { recall } : {}),
     }));
   } catch { /* fail-open: dedup is an optimisation, never a gate */ }
 }

@@ -16,6 +16,7 @@
  *              (the coordinator only sees the final message — #61).
  */
 
+import { readSurface } from "./surface.mjs";
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 // The spec shapes are NOT written here any more. They come from the one table
@@ -106,7 +107,7 @@ function statMtime(p) { try { return statSync(p).mtimeMs; } catch { return 0; } 
  * .capture-instructions.md (below); the per-session .md only needs to point at
  * it plus carry the part that's actually per-session, the worklist.
  */
-function renderDurableMd(sid, aid, entries) {
+function renderDurableMd(root, sid, aid, entries) {
   return `**Notebook capture point.** Full instructions: \`.coldstart/notebook/.capture-instructions.md\` \
 (stable — re-Read it once; it does not change per session). This file holds only today's worklist.
 
@@ -114,7 +115,9 @@ WORKLIST — files you actually read this session, most-worked first:
 
 ${worklistLines(entries)}
 
-Write command: node <cli> kb write /tmp/notes.json --root <root> --session ${sid} --agent ${aid} --force
+Write command: ${readSurface(root) === "mcp"
+    ? `the \`kb_write\` tool with \`specs\` (one array), \`session: "${sid}"\`, \`agent: "${aid}"\``
+    : `node <cli> kb write /tmp/notes.json --root <root> --session ${sid} --agent ${aid}`}
 `;
 }
 
@@ -132,7 +135,7 @@ function writeDurableWorklist(root, sid, aid, entries) {
     const dir = join(root, ".coldstart", "notebook");
     mkdirSync(dir, { recursive: true });
     writeFileSync(worklistJsonPath(root, sid, aid), JSON.stringify({ ts: Date.now(), sid, aid: aid || "main", files, wrote: [] }));
-    writeFileSync(worklistMdPath(root, sid, aid), renderDurableMd(sid, aid || "main", entries));
+    writeFileSync(worklistMdPath(root, sid, aid), renderDurableMd(root, sid, aid || "main", entries));
     pruneStaleWorklists(dir, worklistKey(sid, aid));
   } catch { /* best-effort */ }
 }
@@ -170,7 +173,7 @@ function loadChecklistOverride(root) {
  * repo's stale copy instead of silently drifting; bump when the template below
  * changes.
  */
-const INSTRUCTIONS_VERSION = 2;
+const INSTRUCTIONS_VERSION = 3; // v3 2026-11-29: write/decision commands per surface (CLI vs MCP), no --force
 const INSTRUCTIONS_VERSION_TAG = `<!-- coldstart:capture-instructions:v${INSTRUCTIONS_VERSION} -->`;
 
 function captureInstructionsPath(root) {
@@ -272,20 +275,12 @@ with several of its symbols. file-hub is ONLY for grab-bag files that have no si
 not make a file a hub; having no one purpose does.
   Update = the same spec plus "id":"<id from the worklist>". Retract a note you \
 found wrong: {"op":"retract","id":"<id>","target":{"kind":"note"}} (as one array element).
-  cat > /tmp/notes.json <<'JSON'
-  [ {…note 1…}, {…note 2…} ]
-JSON
-  node "{{CLI}}" kb write /tmp/notes.json --root "{{ROOT}}" --session {{SID}} --agent {{AID}} --force
-  Full shapes: run \`node "{{CLI}}" kb write --root "{{ROOT}}"\` with no spec — it prints the guide.
-  (Keep --session/--agent exactly as written — they point coverage at THIS agent's worklist.)
+{{WRITE_CMDS}}
 
 FLOW DECISION — record what you decided about FLOWS (created a new one, folded into an \
 existing one, or none) so the flow gate can be measured. Ride it on the SAME batch write — it \
-is a flag, not a second command:
-  node "{{CLI}}" kb write /tmp/notes.json --root "{{ROOT}}" --session {{SID}} --agent {{AID}} --force \\
-    --decision <none|new|update> [--id <flow id>] --why "<one clause>"
-Only when you wrote NO notes at all is there no write to carry it, and then run it alone:
-  node "{{CLI}}" kb flow-decision --decision none --why "<one clause>" --root "{{ROOT}}" --session {{SID}}`;
+is part of that call, not a second one:
+{{DECISION_CMDS}}`;
 }
 
 /** Ensure the permanent instructions file exists and is current; return its
@@ -346,6 +341,25 @@ export function buildCapturePayload(args) {
   return payload;
 }
 
+// No --force: it skipped kb write's duplicate gate (a 2026-07 validation-run setting, "duplicates are observable
+// data"). Off now, a near-duplicate flow/lesson comes back as candidates and the agent answers with into / is_new.
+const CLI_WRITE_CMDS = `  cat > /tmp/notes.json <<'JSON'
+  [ {…note 1…}, {…note 2…} ]
+JSON
+  node "{{CLI}}" kb write /tmp/notes.json --root "{{ROOT}}" --session {{SID}} --agent {{AID}}
+  Full shapes: run \`node "{{CLI}}" kb write --root "{{ROOT}}"\` with no spec — it prints the guide.
+  (Keep --session/--agent exactly as written — they point coverage at THIS agent's worklist.)`;
+const CLI_DECISION_CMDS = `  node "{{CLI}}" kb write /tmp/notes.json --root "{{ROOT}}" --session {{SID}} --agent {{AID}} \\
+    --decision <none|new|update> [--id <flow id>] --why "<one clause>"
+Only when you wrote NO notes at all is there no write to carry it, and then run it alone:
+  node "{{CLI}}" kb flow-decision --decision none --why "<one clause>" --root "{{ROOT}}" --session {{SID}}`;
+const MCP_WRITE_CMDS = `  Call the \`kb_write\` tool ONCE with:
+    specs: [ {…note 1…}, {…note 2…} ], session: "{{SID}}", agent: "{{AID}}"
+  Full shapes: call \`kb_write\` with no spec — it returns the guide.
+  (Keep session/agent exactly as written — they point coverage at THIS agent's worklist.)`;
+const MCP_DECISION_CMDS = `  add to that same \`kb_write\` call: decision: "<none|new|update>", decision_id: "<flow id>" (if any), why: "<one clause>"
+Only when you wrote NO notes at all, call \`kb_write\` with just decision, why and session (no specs).`;
+
 function renderCapturePayload({ root, cli, sid, aid, entries, envelope }) {
   aid = String(aid ?? "main").replace(/[^A-Za-z0-9_-]/g, "") || "main";
   const opening = envelope === "block"
@@ -363,7 +377,12 @@ for it — your findings, not the notebook decision.`
 
   const worklist = worklistLines(entries);
   const source = loadChecklistOverride(root) ?? ensureCaptureInstructions(root);
+  // write + flow-decision commands for how THIS repo's agent reaches coldstart (hooks/surface.mjs): a shell command
+  // for CLI, the kb_write tool for MCP. Substituted first so their own {{CLI}}/{{ROOT}}/… expand below.
+  const mcp = readSurface(root) === "mcp";
   let body = source
+    .replaceAll("{{WRITE_CMDS}}", mcp ? MCP_WRITE_CMDS : CLI_WRITE_CMDS)
+    .replaceAll("{{DECISION_CMDS}}", mcp ? MCP_DECISION_CMDS : CLI_DECISION_CMDS)
     .replaceAll("{{CLI}}", String(cli))
     .replaceAll("{{ROOT}}", String(root))
     .replaceAll("{{SID}}", String(sid))

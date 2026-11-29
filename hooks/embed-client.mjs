@@ -14,8 +14,8 @@ import { PROTOCOL, defaultRepoCacheDir, disabledFlagPath, enabledFlagPath, embed
 export const encodeVec = (v) => Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString("base64");
 export const decodeVec = (s) => { const b = Buffer.from(s, "base64"); return new Float32Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)); };
 
-// OPT-IN while the build is being verified (2026-11-16): runs only with COLDSTART_EMBEDDER=1 or after
-// `init --embedder` (writes enabledFlagPath). COLDSTART_EMBEDDER=0 / `init --no-embedder` always win.
+// OPT-IN, asked by `coldstart init` (the one switch users see): runs only after `init --embedder` (writes
+// enabledFlagPath) or with COLDSTART_EMBEDDER=1 (tests). COLDSTART_EMBEDDER=0 / `init --no-embedder` always win.
 // Flip to opt-out (installed by default, design Decision 3) once its surfaces pass their evals.
 /** Turned off on purpose (kill switch / `init --no-embedder`). Always wins, for every caller. */
 export const embedderOff = () => process.env.COLDSTART_EMBEDDER === "0" || existsSync(disabledFlagPath());

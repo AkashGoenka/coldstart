@@ -41,7 +41,7 @@ const jsonLd = {
   <Head
     title={title}
     description={description}
-    keywords="codebase memory, how it works, agent memory, codebase index, note freshness, no embeddings, AI coding agents, coldstart"
+    keywords="codebase memory, how it works, agent memory, codebase index, note freshness, local embedding model, AI coding agents, coldstart"
     canonicalPath="/how-it-works/"
     ogType="article"
     ogTitle="How coldstart works — codebase memory for AI coding agents"
@@ -107,16 +107,16 @@ const jsonLd = {
 
       <a class="temp-col cold how-card" href="/how-it-works/navigation/">
         <div class="temp-kick">The navigation layer</div>
-        <h3>An exact map, no embeddings</h3>
+        <h3>An exact map, kept current</h3>
         <p>
           Paths, symbol names, imports and calls, parsed and kept current in the background. Queried
-          with two lookups, answered without a model call.
+          with two lookups, answered without an LLM call.
         </p>
         <div class="temp-items">
           <div class="temp-item">find — which files match these terms</div>
           <div class="temp-item">gs — one file's shape and its callers</div>
           <div class="temp-item">ranked on checkable evidence</div>
-          <div class="temp-item">no embeddings, no API key</div>
+          <div class="temp-item">runs locally, no API key</div>
           <div class="temp-item">useful from the first lookup</div>
         </div>
         <span class="how-card-go">How navigation works <span class="ar" aria-hidden="true">→</span></span>

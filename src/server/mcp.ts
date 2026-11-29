@@ -82,14 +82,14 @@ export const TOOL_DEFINITIONS = [
   {
     name: 'kb_search',
     description:
-      'Search the repo\'s NOTEBOOK — durable notes past agents wrote after finishing tasks here (file purposes, cross-file flows, traps/lessons, established absences). Try this BEFORE find when the task might have been seen before: a hit can answer outright or point straight at the right files, skipping a search. Pass plain task words (symptoms work: "logout loop after refresh"), symbol names, or file names.\n\n' +
-      'Results are inlined in full with a freshness stamp computed against the CURRENT code: [fresh] = the cited file is byte-identical to when the note was verified; [evidence changed: <path>] = that file drifted since — re-verify before relying on it (and correct the note if it proved wrong: `coldstart kb write`). Absence notes ("there is no X") are re-checked live. No hits or an empty notebook → fall through to find, no tax.',
+      'Ask a QUESTION about this repo when you know what you want to learn but not where it lives. Returns the NOTEBOOK notes past agents wrote here (file purposes, cross-file flows, lessons, absences) AND the code files ranked for your question. Use `find` instead when you already know the exact names.\n\n' +
+      'Each note shows a freshness stamp computed against the CURRENT code and its note file path (open it for the full note): [fresh] = the cited file is byte-identical to when the note was verified; [evidence changed: <path>] = that file drifted since, re-verify before relying on it (and correct the note if it proved wrong: kb_write).',
     inputSchema: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: 'Plain task words, symptoms, symbol names, or file names. Same over-supply rule as find: pass every salient token.',
+          description: 'One sentence: what you want to know, in plain words, plus the identifiers you already know (e.g. "how does the keeper decide between patching and rebuilding the index after a branch switch").',
         },
       },
       required: ['query'],
@@ -152,6 +152,13 @@ export const TOOL_DEFINITIONS = [
           type: 'string',
           description: 'Optional agent id (given in a capture prompt, alongside session). Selects THIS agent stream\'s durable worklist for the coverage line so a subagent does not clear the main agent\'s list. Defaults to "main".',
         },
+        decision: {
+          type: 'string',
+          enum: ['none', 'new', 'update'],
+          description: 'Capture prompt\'s FLOW DECISION: what you decided about flow notes this capture (created a new one, updated an existing one, or none). Recorded for measurement only. May be sent without `specs` when you wrote no notes at all.',
+        },
+        decision_id: { type: 'string', description: 'With `decision`: the flow note id you created or updated.' },
+        why: { type: 'string', description: 'With `decision`: one clause on why.' },
       },
       required: [],
     },
@@ -245,15 +252,16 @@ export function registerToolHandlers(
       }
 
       case 'kb_search': {
-        const { kbSearch, renderSearchPage } = await import('../kb/search.js');
+        // Same page as CLI `kb search` (src/kb/ask.ts): notes + code files for a question.
+        const { kbAsk, renderAskPage } = await import('../kb/ask.js');
         const { loadKbNotesIndex } = await import('../kb/notes-index.js');
         const query = String(params['query'] ?? '');
         if (!query.trim()) {
           result = { error: 'kb_search needs a `query`' };
           break;
         }
-        const searchResult = await kbSearch(index.rootDir, query, { notesIndex: loadKbNotesIndex(index.rootDir, opts.cacheDir), source: 'tool' });
-        result = { __rawText: renderSearchPage(index.rootDir, query, searchResult) };
+        const a = await kbAsk(index.rootDir, index, query, { notesIndex: loadKbNotesIndex(index.rootDir, opts.cacheDir), surface: 'mcp' });
+        result = { __rawText: renderAskPage(a) };
         break;
       }
 
@@ -279,6 +287,18 @@ export function registerToolHandlers(
         // batch of one for a single/manual write. Neither → the full guide.
         const rawSpecs = params['specs'] ?? params['spec'];
         const isBatch = Array.isArray(rawSpecs);
+        // FLOW DECISION (same metric line as CLI `kb write --decision` / `kb flow-decision`), alone or with the write
+        const decision = String(params['decision'] ?? '');
+        if (['none', 'new', 'update'].includes(decision)) {
+          const { logMetric, notebookExists } = await import('../kb/store.js');
+          if (notebookExists(index.rootDir)) logMetric(index.rootDir, 'capture', {
+            event: 'flow-decision', decision,
+            id: params['decision_id'] ? String(params['decision_id']) : undefined,
+            why: params['why'] ? String(params['why']) : undefined,
+            session: params['session'] ? String(params['session']) : undefined,
+          });
+          if (rawSpecs === undefined || rawSpecs === null) { result = { status: 'recorded', decision }; break; }
+        }
         if (rawSpecs === undefined || rawSpecs === null
           || (!isBatch && (typeof rawSpecs !== 'object'))) {
           result = { __rawText: writeGuideMcp() };
@@ -293,6 +313,11 @@ export function registerToolHandlers(
           session: params['session'] ? String(params['session']) : undefined,
           agent: params['agent'] ? String(params['agent']) : undefined,
         });
+        // same ping as CLI `kb write` (it used to wait for the next keeper save or prompt)
+        if (batch.outcomes.some((o) => o.status === 'written')) {
+          const { notifyEmbedder, repoCacheDir } = await import('../../hooks/embed-client.mjs');
+          void notifyEmbedder('notes-changed', index.rootDir, repoCacheDir(index.rootDir), {}, { optIn: false }).catch(() => {});
+        }
         if (!isBatch) {
           // Single-spec result stays shape-compatible with the pre-batch tool.
           const o = batch.outcomes[0];
