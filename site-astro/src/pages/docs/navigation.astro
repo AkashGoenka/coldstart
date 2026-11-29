@@ -68,6 +68,7 @@ const techArticleJsonLd = {
         </div>
       </div>
       <p style="margin-top:16px">Pass <b>every salient identifier</b> from your task — the symbol, the domain noun, the rare token you half-remember — not one distilled keyword. <code>find</code> ranks by coverage and shows where the terms cluster, often answering without opening anything. Its reference pass runs on ripgrep, competing with raw grep on speed.</p>
+      <p style="margin-top:12px">When the local embedding model is installed and the terms read like a question in plain words rather than identifiers, the top 25 files are re-ordered by meaning. The model only re-orders the files the exact pass found; queries made of identifiers keep the exact order, and every file still shows why it ranked.</p>
       <div class="flags">
         <div class="flag-row"><span class="fk">--path GLOB</span><span class="fv">Scope to matching paths. Comma-combine; prefix <code>!</code> to exclude.</span></div>
         <div class="flag-row"><span class="fk">--tests</span><span class="fv">Include test files (excluded by default).</span></div>

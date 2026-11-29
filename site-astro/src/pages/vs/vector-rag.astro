@@ -10,7 +10,7 @@ import '../../styles/how.css';
 
 const title = 'coldstart vs vector RAG for codebase memory | coldstart';
 const description =
-  'Code already has ground truth — imports, symbol definitions, a call graph. RAG approximates that structure with embeddings and a similarity score. Here is what that approximation costs, and where it still wins.';
+  'Code already has ground truth — imports, symbol definitions, a call graph. Chunk-based RAG approximates that structure by embedding the code. coldstart embeds only what each file declares, and lets that re-order an exact answer. Here is what the difference costs, and where RAG still wins.';
 
 const jsonLd = {
   '@context': 'https://schema.org',
@@ -29,11 +29,11 @@ const jsonLd = {
   <Head
     title={title}
     description={description}
-    keywords="RAG vs AST, vector search for code, embeddings for code search, codebase memory, semantic code search, AI coding agent architecture, retrieval augmented generation, code index without embeddings"
+    keywords="RAG vs AST, vector search for code, embeddings for code search, codebase memory, semantic code search, AI coding agent architecture, retrieval augmented generation, local embedding model"
     canonicalPath="/vs/vector-rag/"
     ogType="article"
     ogTitle="coldstart vs vector RAG for codebase memory"
-    ogDescription="Code already has ground truth. RAG approximates it with embeddings and a similarity score. Here is what that approximation costs, and where it still wins."
+    ogDescription="Code already has ground truth. Chunk-based RAG approximates it by embedding the code. coldstart embeds what each file declares, and only to re-order an exact answer."
     themeColor="#070a11"
   />
   <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
@@ -53,8 +53,10 @@ const jsonLd = {
     <p class="lead">
       RAG earned its place doing something real: finding the passage that means what you mean without
       using your words. Applied to a codebase, it's approximating something that's <b>already exact</b>
-      — imports, symbol definitions, a call graph the parser can compute for free. Here's what that
-      approximation costs, and the one place it's still the right tool.
+      — imports, symbol definitions, a call graph the parser can compute for free. coldstart uses
+      embeddings too, but on something else: one line per file, its path and the names it declares,
+      and only to re-order an answer the exact index already gave. Here's what the difference costs,
+      and the one place chunk-based RAG is still the right tool.
     </p>
     <a class="how-back" href="/">← back to the overview</a>
   </div>
@@ -64,12 +66,13 @@ const jsonLd = {
 <section class="how-sec">
   <div class="wrap">
     <div class="how-sec-head rv">
-      <h2>One of these is computed. The other is guessed.</h2>
+      <h2>Embed the code, or embed what the code declares.</h2>
       <p>
         A call graph isn't a fuzzy concept living somewhere in embedding space — it's a fact the
         language already states. <code>import</code>, a function call, a class reference: the parser
-        reads the answer directly. RAG doesn't get to read it directly. It chunks the text, embeds the
-        chunks, and asks a vector store which ones <i>sound</i> related.
+        reads the answer directly. Chunk-based RAG doesn't get to read it directly. It chunks the text,
+        embeds the chunks, and asks a vector store which ones <i>sound</i> related. coldstart keeps the
+        parser's answer as the answer, and gives a small local model one job on top: a vote on the order.
       </p>
     </div>
 
@@ -87,8 +90,9 @@ const jsonLd = {
           <div class="temp-item">imports resolved exactly, not inferred</div>
           <div class="temp-item">call graph built from real references</div>
           <div class="temp-item">a changed file repatches in milliseconds</div>
-          <div class="temp-item">zero model calls, zero API key</div>
-          <div class="temp-item">the same query returns the same rank, always</div>
+          <div class="temp-item">embeds one line per file: path + declared names</div>
+          <div class="temp-item">editing a function body never re-embeds</div>
+          <div class="temp-item">no LLM calls, no API key, runs on your machine</div>
         </div>
       </div>
 
@@ -113,7 +117,9 @@ const jsonLd = {
       <b>Neither of these is the "advanced" one.</b> RAG is the right call when there's no structure to
       exploit — prose, tickets, a wiki, anything where your words and the target's words can legitimately
       differ. Source code is the opposite case: it already declares its own structure, in a form a parser
-      reads deterministically. Approximating a fact you can compute is a trade, not an upgrade.
+      reads deterministically. Approximating a fact you can compute is a trade, not an upgrade. Where
+      meaning does help, on a question phrased in words, coldstart lets the model re-order the exact
+      candidates; on a question that names an identifier, the model is left out.
     </div>
   </div>
 </section>
@@ -143,13 +149,14 @@ const jsonLd = {
       </div>
 
       <div class="state move rv rv-d1">
-        <div class="state-when">As the repo grows</div>
-        <div class="state-tag">rank drift</div>
-        <h3>Yesterday's top result isn't today's</h3>
+        <div class="state-when">When the answer is wrong</div>
+        <div class="state-tag">no evidence</div>
+        <h3>A rank with no reason attached</h3>
         <p>
-          Cosine similarity gives no stability guarantee. Add ten unrelated files anywhere in the repo
-          and a query that used to surface the right file at rank one can drift to rank four — with
-          nothing about the query or the target having changed.
+          A similarity score is not evidence. There is no line to point at and say that is why this
+          chunk ranked, so the agent either trusts the number or spends turns re-verifying it. In
+          coldstart a re-ordered file still arrives with the query terms it covers and the lines they
+          sit on, so it can be judged without opening it.
         </p>
       </div>
 
@@ -182,8 +189,10 @@ const jsonLd = {
         None of this makes embeddings the wrong tool, full stop — it makes them a poor fit for a corpus
         that already has ground truth. <b>If your codebase's vocabulary is genuinely inconsistent</b> —
         legacy code where names don't match concepts, or you're searching for "the thing that does X"
-        with no shared words at all — that's a real RAG win coldstart doesn't claim. Its own
-        <code>find</code> covers a slice of that with a repo-wide grep-recall pass, not a semantic one.
+        with no shared words at all — that's a real RAG win coldstart doesn't claim for files. Its
+        <code>find</code> covers a slice of that with a repo-wide grep pass, and the local model only
+        re-orders what that pass found, so a file that shares no words with the question never reaches
+        it. A note often bridges the gap: notes are found by meaning, and they point at the files.
       </span>
     </div>
   </div>
@@ -219,7 +228,8 @@ const jsonLd = {
           <h3>A memory is a claim someone made, not a fact you can recompute.</h3>
           <p>
             The reasoning behind it is gone the moment the session ends. An embedding of that claim
-            doesn't fix that — it just makes the claim searchable while it silently goes stale.
+            doesn't fix that — it makes the claim findable, not trustworthy. coldstart embeds its notes
+            too, to find them by meaning, but whether to trust one never comes from the score.
           </p>
         </div>
       </div>
@@ -249,10 +259,10 @@ const jsonLd = {
 <section class="how-close">
   <div class="wrap">
     <div class="rv">
-      <h2>No vector store to stand up. No embedding bill.</h2>
+      <h2>No vector store to stand up. No API bill.</h2>
       <p>
-        One index, kept current in the background, plus notes that check themselves. Two commands and
-        it starts working on whatever repo you're in.
+        One index, kept current in the background, a small model that runs on your machine, and notes
+        that check themselves. Two commands and it starts working on whatever repo you're in.
       </p>
       <div class="how-cmds has-copy">
         <button type="button" class="copy-btn" data-copy="npm install -g @cstart/coldstart&#10;coldstart init" aria-label="Copy install commands">Copy</button>

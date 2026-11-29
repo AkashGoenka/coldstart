@@ -8,7 +8,7 @@ import '../../styles/tokens.css';
 import '../../styles/docs.css';
 import '../../styles/how.css';
 
-const title = 'How the navigation layer works — an exact map, no embeddings | coldstart';
+const title = 'How the navigation layer works — an exact map, kept current | coldstart';
 const description =
   'How coldstart answers "where does this live?" without a model call: a small exact map of paths, symbols, imports and calls, kept current in the background, queried with two lookups — find and gs.';
 
@@ -29,11 +29,11 @@ const jsonLd = {
   <Head
     title={title}
     description={description}
-    keywords="code navigation, codebase index, find files, call graph, import graph, no embeddings, AI coding agents, coldstart, find, gs"
+    keywords="code navigation, codebase index, find files, call graph, import graph, exact index, AI coding agents, coldstart, find, gs"
     canonicalPath="/how-it-works/navigation/"
     ogType="article"
-    ogTitle="How the navigation layer works — an exact map, no embeddings"
-    ogDescription="A small exact map of paths, symbols, imports and calls, kept current in the background, queried with two lookups. No embeddings, no API key, no waiting."
+    ogTitle="How the navigation layer works — an exact map, kept current"
+    ogDescription="A small exact map of paths, symbols, imports and calls, kept current in the background, queried with two lookups. No API key, no LLM calls, no waiting."
     themeColor="#070a11"
   />
   <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
@@ -108,8 +108,10 @@ const jsonLd = {
 
     <div class="temp-verdict rv">
       That's why there's no vector database, no generated summaries, and no API key to paste.
-      <b>The semantic layer is the agent.</b> coldstart's job is to put the right files in front of
-      it, exactly and instantly, and then stay out of the way.
+      <b>The agent supplies the meaning.</b> coldstart's job is to put the right files in front of
+      it, exactly and instantly, and then stay out of the way. A small model on your machine may
+      re-order those files when the question is phrased in words; it never reads the code and never
+      decides what counts as a match.
     </div>
   </div>
 </section>

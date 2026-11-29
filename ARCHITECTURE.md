@@ -11,7 +11,7 @@ coldstart is a **routing layer** for AI agents, not a semantic search engine. It
 - Where does the code for a concept live? → `find`
 - What's in this file, what does it import, and who uses it? → `gs`
 
-It deliberately avoids behavioral summaries, embeddings, and heavy ranking. The agent brings the semantics; coldstart brings token → file retrieval over a static index.
+It generates no behavioral summaries: meaning is written by agents, as notebook notes. The index stays exact (paths, symbols, exports, import/call edges). An optional local embedding model only *orders* candidates for prose-shaped prompts: it embeds a per-file sketch (path + declared symbol names, `src/embedder/sketch.ts`) and the notes, never code chunks.
 
 Two properties follow from that and drive everything below:
 
@@ -175,7 +175,14 @@ A repo-local knowledge base written and read by agents: `coldstart kb search|loo
 - **Concurrency (stress-validated):** multiple sessions write safely with no lock. Per-note logs mean distinct notes never contend; same-log appends are single O_APPEND writes (validated at 30 concurrent ~100KB records). Freshly-coined flow/lesson ids are created with `O_EXCL` — a coin race loses EEXIST and re-coins, so two same-moment captures become two visible notes, never a silent merge (`--into` merges stay non-exclusive). The fold **unions** anchor symbol lists (concurrent writers each stamp arrays built from the state they saw; replace semantics dropped symbols). Derived md (`notes/<id>.md`, `_index.md`) is written temp+rename — readers never see a truncated note. `kb write -` reads stdin as a stream (fd-0 `readFileSync` throws EAGAIN on pipes). Regression suites: `tests/kb-store-atomic.test.ts`, `tests/kb-concurrent-create.test.ts`.
 - **Decoupled from the code index:** `kb search` never loads the code index. The keeper derives a small `kb-notes.json` sidecar (anchor-symbol inventories + absence stamps for freshness rendering) — refreshed single-flight at watch start, on `.raw` batches, and post-save. kb readers degrade gracefully (freshness marks only) until the first stamp exists.
 - **Git publishing:** `kb commit` is the one sanctioned path to git — it pathspec-commits only the notebook's committed surface (`.raw/`, `okf.yaml`, `.gitignore`), so note-writing cadence never rides inside feature commits, and it respects an owner's decision to gitignore the notebook entirely.
-- **Capture/recall hooks** (`hooks/kb-elicit.mjs`, `hooks/kb-recall.mjs`): Stop/SubagentStop elicits a note only when the session did deep reads (whole-file Reads / `gs` calls — "needs a read you haven't done? then don't write"); UserPromptSubmit runs `kb search --hook` (BM25 over title + prose) and, when the top note clearly leads, injects up to three notes as a compact title+gist block (6 KB cap, framed as reference data, never instructions). Wired by `coldstart kb init` (the main `init` wires only the find/gs hooks).
+- **Capture hook** (`hooks/kb-elicit.mjs`): Stop/SubagentStop is trigger-timed: every stop updates per-file evidence silently, and only when the trigger fires is the capture checklist + worklist delivered. Wired by the main `init` on all three hosts.
+
+## Prompt-time recall, nudges, seeding
+
+- **Recall** (`src/retrieve/recall.ts`, entered from every host's prompt hook via `hooks/recall-run.mjs` → `coldstart recall --stdin`): one retrieval call ranks notes (and files, with the embedder) for the prompt, and a decision matrix picks one action: **show** (first prompt, after a compaction, or a new topic: up to 3 note pointers + files), **hint** (a follow-up with an unseen note: one line pointing at `kb search`), or **silent** (a terse continuation, or nothing new). No similarity thresholds; scores only order. Every decision is logged to `.metrics/recall-log.jsonl`.
+- **Embedder** (`src/embedder/`): a per-machine local daemon embeds file sketches and notes; readers never embed. Off or not installed → BM25 fallback, same output shape. Vendored code and data dumps are never embedded (`src/indexer/vendor.ts`, `sketchFilter`).
+- **Nudges** (`hooks/nudge-handler.mjs`, PostToolUse): detectors for search spirals, empty searches, re-slicing the same file, and the co-change nudge (`hooks/cochange-nudge.mjs`: once a second distinct file is edited, the files git history says move with them). Wording follows the repo's surface (`.coldstart/surface.json`, `hooks/surface.mjs`).
+- **Seeding** (`templates/seed-notes.md`): a skill `init` writes for each host; a multi-agent orchestrator prompt that writes the first notes. coldstart itself makes no model calls here; the host agent runs it.
 
 ---
 
@@ -191,4 +198,4 @@ Per-file signals: `domainMap`, `importedByCount`, `transitiveImportedByCount`, `
 
 It **is** a local, static, offline index + routing layer for coding agents — a fast structural context provider and one-hop symbol-level dependency view.
 
-It is **not** a replacement for code reading, a semantic RAG/embedding platform, a behavioral summarizer, or a networked/multi-machine service.
+It is **not** a replacement for code reading, a chunk-based RAG platform, a behavioral summarizer, or a networked/multi-machine service.

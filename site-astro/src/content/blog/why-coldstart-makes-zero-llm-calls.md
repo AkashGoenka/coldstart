@@ -1,27 +1,29 @@
 ---
 title: "Why coldstart makes zero LLM calls"
-description: "coldstart is two parts: a notebook of AI-written notes, and a navigation layer that decides which files are relevant to a query. The obvious way to build that second part is embeddings and similarity search. Here's why it uses declared identity and a real grep pass instead."
-lead: "coldstart has two parts: a notebook where an agent writes down what it worked out about your code, and a navigation layer that finds which files matter for a question. This is about the second part. The obvious way to build it is to have an AI model read every file and match by meaning instead of exact words. I wanted that to be the answer for a while. It kept failing in ways that were hard to explain to whoever was watching it fail, so I stopped reaching for it."
-keywords: "embeddings for code search, semantic code search, AI coding agent architecture, no LLM calls, code index without embeddings"
+description: "coldstart is two parts: a notebook of AI-written notes, and a navigation layer that decides which files are relevant to a query. The obvious way to build that second part is embeddings and similarity search over the code. Here's why it ranks by declared identity and a real grep pass first, and where a small local embedding model is allowed in."
+lead: "coldstart has two parts: a notebook where an agent writes down what it worked out about your code, and a navigation layer that finds which files matter for a question. This is about the second part. The obvious way to build it is to have an AI model read every file and match by meaning instead of exact words. I wanted that to be the answer for a while. It kept failing in ways that were hard to explain to whoever was watching it fail, so I stopped reaching for it as the thing that decides."
+keywords: "embeddings for code search, semantic code search, AI coding agent architecture, no LLM calls, local embedding model"
 kicker: "Architecture"
 ogDescription: "Embeddings buy you fuzzy conceptual matches. They also buy you a second store that lags the code and an answer with no evidence attached. Most navigation questions need neither."
 publishDate: 2026-08-08
-readingTime: "6 min"
+readingTime: "7 min"
 tags: ["architecture", "embeddings", "search"]
 next: "why-most-token-savings-tools-lie"
 ---
+
+*Updated 30 November 2026. coldstart now ships an optional embedding model that runs on your machine. It still makes no LLM calls. The sections below say where the model is used and where it isn't.*
 
 Here is the kind of thing a coding agent actually asks while it is working. Where is the function named `resolveImports`. Who calls this symbol. Which file defines the class this stack trace is pointing at. Which of these three similarly named files is the one the config actually loads.
 
 Every one of those is answered by something the code already declares about itself: a filename, a path segment, an exported name, an import edge. Not one of them requires anything to work out what the code *means*. I bring this up first because it is the observation the rest of the post rests on, and because it is easy to design past.
 
-coldstart is built from two parts. One is a notebook: an agent writes down what it worked out about your code after a real task, so the next session doesn't re-discover the same thing from scratch. Those notes are AI-written, full stop. The other is a navigation layer (`find` and `gs`) that decides which files are relevant to a question and maps how they connect. This post is about that second part, and the claim is narrower than the title alone tells you: the navigation layer never calls out to an AI model of its own to decide what's relevant, even though the notebook sitting right next to it is nothing but AI-written notes.
+coldstart is built from two parts. One is a notebook: an agent writes down what it worked out about your code after a real task, so the next session doesn't re-discover the same thing from scratch. Those notes are AI-written, full stop. The other is a navigation layer (`find` and `gs`) that decides which files are relevant to a question and maps how they connect. This post is about that second part, and the claim is narrower than the title alone tells you. The navigation layer never asks a language model anything. What decides which files are relevant is the exact pass: declared names and a grep. A small embedding model, running locally, is allowed one job after that: re-ordering the top of the list the exact pass already produced, when your question is phrased in words rather than identifiers. It never adds a file the exact pass didn't find, and it stays out of queries that name an identifier.
 
 ## Why the semantic version looks like the right answer
 
 Some code-search tools build that navigation layer by having a model "understand" your concept instead of matching your words. Ask for "auth" and get back a file called `session_token_validator.py`, even though the word auth never appears in it.
 
-That is a real capability, coldstart doesn't have it, and when it lands it is plainly the better answer: the query you were able to think of finds the file you were not able to name. I could have built it in. I wanted it to be the answer for a while. It's worth being honest about why I stopped reaching for it.
+That is a real capability, and when it lands it is plainly the better answer: the query you were able to think of finds the file you were not able to name. I wanted it to be the answer for a while. coldstart now has a narrow version of it, described further down, but not the one most tools build. It's worth being honest about why I stopped reaching for the usual one.
 
 ## What the trick costs after the demo
 
@@ -35,7 +37,7 @@ The second cost is that you cannot check the answer.
 
 An embedding search hands back a similarity score. A score is not evidence. There is no line you can point at and say *that* is why this file ranked, so when the answer is wrong there is nothing to debug, and when it is right you cannot tell whether it was right for a reason or by luck. That matters more than it sounds for a tool an agent calls dozens of times a session, because the agent is in the same position I am. Given a file with a number attached, it either trusts the number or spends turns re-verifying, and a good agent re-verifies. Given a file with "these three terms from your query are defined here, at these lines," it can judge on the spot and move on.
 
-I want to be careful about what I am not claiming. I have not built an embedding index over these repositories and raced it against `find`, so I have no measurement saying one retrieves better than the other, and I am not going to imply one. The staleness window above is mechanical and I will defend it as stated. This second one is a design judgment about what an agent can act on, and it should be read as that.
+I want to be careful about what I am not claiming. When I first wrote this, I had not raced an embedding index against `find` at all. I have since measured the narrow version described below on two repositories, and it is used exactly where it helped. That is not a measurement of the usual chunk-the-code approach, and I am not going to imply one. The staleness window above is mechanical and I will defend it as stated. This second one is a design judgment about what an agent can act on, and it should be read as that.
 
 <figure class="wide essay-fig ">
 <div class="fig-plot">
@@ -76,15 +78,27 @@ I want to be careful about what I am not claiming. I have not built an embedding
 
 Files already declare their own identity: a filename, the segments of its path, the names it exports. Most of the time, the thing you're looking for is named close to what you'd call it, because someone wrote that name for exactly the reason you're now searching for it: so the next person reading the codebase could find it. coldstart ranks files by how many of your query terms they actually cover, using that declared identity plus a real repo-wide text search (backed by [ripgrep](https://github.com/BurntSushi/ripgrep), a fast plain-text search tool, where it's available; plain `git grep` where it isn't).
 
+## Where the model is allowed in
+
+The exact pass decides which files are candidates. After that, if the embedding model is installed, it gets a vote on the order of the top 25. It never reads a file's code. It embeds one short line per file: the path and the names the file declares. Your question is embedded the same way, and files whose line sits closest move up a little.
+
+Three things follow from that, and they are why I was willing to let it in:
+
+- **Editing a function body costs nothing.** The line only changes when a file's names change. Most edits leave it alone, so there is no re-embedding to fall behind on.
+- **The evidence stays.** A re-ordered file still arrives with the terms it covers and the lines they sit on. The model moves files; it never replaces the reason a file ranked.
+- **Identifiers stay exact.** When your query names a symbol or a path, the model is left out entirely. It only votes when the question is phrased in words, which is where it helped when I measured it.
+
+The notebook is the one place the model ranks by meaning on its own. Notes are prose written by agents, so a question in plain words is the right way to find them.
+
 ## Where coldstart is the worse tool
 
-This is a worse tool than an embedding-based search for a genuinely fuzzy conceptual query, one where nothing in your vocabulary overlaps with anything in the file. I don't think that's a gap worth pretending away. If you want that kind of retrieval, point an embedding-based tool at the same repo. coldstart isn't trying to be the same thing done differently, it's trying to be exact where exactness is available, and honest about the rest. ([More on where that line actually falls.](/vs/vector-rag/))
+For files, this is still a worse tool than an embedding-based search for a genuinely fuzzy conceptual query, one where nothing in your vocabulary overlaps with anything in the file. The model only re-orders what the exact pass found, so a file that shares no words with your question never reaches it. I don't think that's a gap worth pretending away. Often a note bridges it: if an agent has written down what that file is for, the note is found by meaning and points at the file. If you want that kind of retrieval over raw code, point an embedding-based tool at the same repo. coldstart isn't trying to be the same thing done differently, it's trying to be exact where exactness is available, and honest about the rest. ([More on where that line actually falls.](/vs/vector-rag/))
 
 ## Why the exact half is the common half
 
 The questions at the top of this post are not a flattering sample. They are what watching real sessions turns up: most navigation during an actual task isn't conceptual at all, it's literal, and the code already answers the literal kind definitively, in its names and its structure. Paying for an AI model call, plus the staleness window that comes with it, to answer a question the filenames already settle is a bad trade, made worse by the fact that it happens on almost every call, not occasionally.
 
-There's a second reason that matters less philosophically and more practically: coldstart runs a background process that keeps its index current as you edit, patching just the changed files within a few seconds of a save. That only works cheaply because there's no AI model to call and no number-list to recompute. A patch is a few milliseconds of parsing per changed file. Re-running a model over every file that frequently, for every keystroke-adjacent save across a session, isn't something you'd want to pay for even if you could.
+There's a second reason that matters less philosophically and more practically: coldstart runs a background process that keeps its index current as you edit, patching just the changed files within a few seconds of a save. That only works cheaply because the index itself has no model to call and no number-list to recompute. A patch is a few milliseconds of parsing per changed file. The embedding model runs in a separate background process, only when a file's names change, and a patch never waits for it. Re-running a model over every file's code that frequently, for every keystroke-adjacent save across a session, isn't something you'd want to pay for even if you could.
 
 ## The actual bet
 

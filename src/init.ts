@@ -750,9 +750,13 @@ export function wireClaudeCommand(cwd: string, cmd: UserCommand): 'created' | 'u
   // Claude substitutes ${CLAUDE_SESSION_ID} in the command markdown before the
   // leading `!` runs the bash, so capture targets the session the user typed
   // /capture-notes in. Other commands ignore the arg.
+  // disable-model-invocation: these are user-typed only (the hooks drive
+  // capture/repair on their own), so keep them out of the agent's skill
+  // listing entirely instead of spending context on every turn.
   return writeOwnedFile(path.join(cwd, '.claude', 'commands', `${cmd.name}.md`), `---
 description: ${cmd.description}
 allowed-tools: Bash(node:*)
+disable-model-invocation: true
 ---
 
 !\`${cmd.invocation('${CLAUDE_SESSION_ID}')}\`
@@ -831,6 +835,55 @@ function writeOwnedFile(filePath: string, body: string): 'created' | 'updated' {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, body);
   return existed ? 'updated' : 'created';
+}
+
+// ---------------------------------------------------------------------------
+// The seed-notes skill (prompt-only, no CLI invocation)
+// ---------------------------------------------------------------------------
+
+/** `seed-notes`: the multi-agent orchestrator that seeds a fresh notebook
+ *  (tested 2026-11-22). Unlike USER_COMMANDS it runs no shell command — the
+ *  body IS the prompt — so it lives outside that table. The body is
+ *  templates/seed-notes.md (single source; docs/seed-prompt.md points at it).
+ *
+ *  Wired for all three hosts. Unlike capture/repair it stays MODEL-invocable
+ *  on Claude and Codex (USER choice 2026-11-29): only name + description sit
+ *  in context; the ~2.5k token body loads on invoke. Because a run costs
+ *  many tokens on large codebases, the description and the body's first paragraph both tell the agent
+ *  to confirm first. Cursor gets a command (user-typed only). */
+export const SEED_COMMAND = 'seed-notes';
+const SEED_DESCRIPTION =
+  'Seed this repo\'s empty or young coldstart notebook with a one-time multi-agent run '
+  + '(can cost quite a lot of tokens on large codebases). Use only when the user explicitly asks to seed, bootstrap or map '
+  + 'the notebook; never start it on your own.';
+
+export function seedNotesBody(): string {
+  return fs.readFileSync(
+    path.resolve(path.dirname(path.dirname(__filename)), 'templates', 'seed-notes.md'), 'utf8');
+}
+
+/** Claude Code: a SKILL (not a command) so the agent can invoke it too. */
+export function wireClaudeSeedSkill(cwd: string): 'created' | 'updated' {
+  return writeOwnedFile(path.join(cwd, '.claude', 'skills', SEED_COMMAND, 'SKILL.md'), `---
+name: ${SEED_COMMAND}
+description: ${SEED_DESCRIPTION}
+---
+
+${seedNotesBody()}`);
+}
+
+export function wireCodexSeedSkill(cwd: string): 'created' | 'updated' {
+  return writeOwnedFile(path.join(cwd, '.agents', 'skills', SEED_COMMAND, 'SKILL.md'), `---
+name: ${SEED_COMMAND}
+description: ${SEED_DESCRIPTION}
+---
+
+${seedNotesBody()}`);
+}
+
+/** Cursor: a plain command (user-typed). */
+export function wireCursorSeedCommand(cwd: string): 'created' | 'updated' {
+  return writeOwnedFile(path.join(cwd, '.cursor', 'commands', `${SEED_COMMAND}.md`), seedNotesBody());
 }
 
 // Back-compat wrappers — the capture command predates the table above.
@@ -1010,6 +1063,7 @@ function setupClaude(cwd: string, exp: Experience): void {
   out(`  commands/     — ${wireClaudeCommand(cwd, USER_COMMANDS.capture)} /${CAPTURE_COMMAND} (capture notes on demand)`);
   out(`  commands/     — ${wireClaudeCommand(cwd, USER_COMMANDS.repair)} /${REPAIR_COMMAND} (fix notes that can't be found)`);
   removeRetiredCommand(path.join(cwd, '.claude', 'commands', `${REPAIR_ALIASES_COMMAND}.md`));
+  out(`  skills/       — ${wireClaudeSeedSkill(cwd)} /${SEED_COMMAND} (one-time notebook seed)`);
 }
 
 function setupCodex(cwd: string, exp: Experience): void {
@@ -1025,6 +1079,7 @@ function setupCodex(cwd: string, exp: Experience): void {
   out(`  .agents/skills — ${wireCodexSkill(cwd, USER_COMMANDS.capture)} $${CAPTURE_COMMAND} skill (capture notes on demand)`);
   out(`  .agents/skills — ${wireCodexSkill(cwd, USER_COMMANDS.repair)} $${REPAIR_COMMAND} skill (fix notes that can't be found)`);
   removeRetiredCommand(path.join(cwd, '.agents', 'skills', REPAIR_ALIASES_COMMAND, 'SKILL.md'));
+  out(`  .agents/skills — ${wireCodexSeedSkill(cwd)} $${SEED_COMMAND} skill (one-time notebook seed)`);
   if (typeof hooks !== 'object') {
     out('');
     out('  ⚠ Codex won\'t run these hooks until you trust them — untrusted hooks');
@@ -1053,6 +1108,7 @@ function setupCursor(cwd: string, exp: Experience): void {
   out(`  commands/     — ${wireCursorCommand(cwd, USER_COMMANDS.capture)} /${CAPTURE_COMMAND} (capture notes on demand)`);
   out(`  commands/     — ${wireCursorCommand(cwd, USER_COMMANDS.repair)} /${REPAIR_COMMAND} (fix notes that can't be found)`);
   removeRetiredCommand(path.join(cwd, '.cursor', 'commands', `${REPAIR_ALIASES_COMMAND}.md`));
+  out(`  commands/     — ${wireCursorSeedCommand(cwd)} /${SEED_COMMAND} (one-time notebook seed)`);
 }
 
 function setupOther(cwd: string, exp: Experience): void {
