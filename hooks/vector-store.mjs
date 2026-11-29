@@ -86,6 +86,10 @@ export function openReader(dir, { recipe, dim = 768 }) {
     }
     return -1;
   }
+  // A segment the writer just compacted away. POSIX: ENOENT. Windows: a file unlinked while another process still
+  // holds it open stays "delete pending", and opening it fails with EPERM/EACCES/EBUSY until the last handle closes,
+  // which made a cross-process reader throw ~1 in 3000 reads on windows-latest. Same meaning: re-read the manifest.
+  const gone = (e) => e.code === "ENOENT" || (process.platform === "win32" && (e.code === "EPERM" || e.code === "EACCES" || e.code === "EBUSY"));
   // One missing segment costs only its own rows (reported via `missing`), never the whole read.
   function attempt(hexKeys, out) {
     const rowBytes = KEY + 4 * man.dim, want = new Map(hexKeys.filter((h) => !out.has(h)).map((h) => [h, keyBuf(h)]));
@@ -93,11 +97,11 @@ export function openReader(dir, { recipe, dim = 768 }) {
     for (const seg of [...man.segments].reverse()) { // newest first
       if (!want.size) break;
       let idx, fd;
-      try { idx = idxOf(seg.name); } catch (e) { if (e.code !== "ENOENT") throw e; missing = true; continue; }
+      try { idx = idxOf(seg.name); } catch (e) { if (!gone(e)) throw e; missing = true; continue; }
       const hits = [];
       for (const [h, kb] of want) { const r = find(idx, kb); if (r >= 0) hits.push([h, kb, r]); }
       if (!hits.length) continue;
-      try { fd = openSync(join(dir, seg.name + ".bin"), "r"); } catch (e) { if (e.code !== "ENOENT") throw e; missing = true; continue; }
+      try { fd = openSync(join(dir, seg.name + ".bin"), "r"); } catch (e) { if (!gone(e)) throw e; missing = true; continue; }
       try {
         const buf = Buffer.allocUnsafe(rowBytes);
         for (const [h, kb, r] of hits) {

@@ -229,7 +229,8 @@ describe("cross-process", () => {
     if (!out.trim()) throw new Error(`reader child printed nothing; stderr: ${err.slice(0, 500)}`);
     const res = JSON.parse(out.trim().split("\n").pop()!);
     expect(res.gets).toBeGreaterThan(50);
-    expect(res).toMatchObject({ wrong: 0, err: 0, missingLive: 0 });
+    // the child prints each caught error to stderr; surface it, or a CI failure says only "err: 1"
+    expect(res, `reader child stderr: ${err.slice(0, 1000)}`).toMatchObject({ wrong: 0, err: 0, missingLive: 0 });
   }, 20000);
 
   it("SIGKILL of the writer mid-work leaves a consistent store with every listed row intact", async () => {

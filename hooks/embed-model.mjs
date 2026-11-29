@@ -100,7 +100,15 @@ async function fetchPart(url, part, f, signal, onBytes) {
         if (written > f.size) return cb(new Error(`${f.path}: server sent more than ${f.size} bytes`));
         onBytes(written); cb(null, chunk);
       } });
-      await pipeline(Readable.fromWeb(res.body), meter, createWriteStream(part, { flags: append ? "a" : "w" }));
+      const out = createWriteStream(part, { flags: append ? "a" : "w" });
+      try { await pipeline(Readable.fromWeb(res.body), meter, out); }
+      catch (e) {
+        // pipeline can reject while a chunk is still queued to disk. Wait for the file to close, or an immediate
+        // resume reads a short .part, asks for bytes=<short>-, and the late chunk then lands too: the file ends up
+        // one chunk OVER size (tests/embed-model.test.ts "resumes a REAL interrupted download", ubuntu CI 11-29).
+        if (!out.closed) await new Promise((r) => { out.once("close", r); out.destroy(); });
+        throw e;
+      }
       return;
     } finally { clearTimeout(stall); signal?.removeEventListener("abort", abort); }
   }
