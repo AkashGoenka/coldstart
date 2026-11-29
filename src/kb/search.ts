@@ -61,6 +61,9 @@ export interface KbSearchOptions {
    * (active, subject exists on this branch) and excludeIds still apply.
    */
   pickIds?: readonly string[];
+  /** strongOnly's scoring and eligibility WITHOUT its margin gate: the retrieval engine (src/retrieve/) ranks and
+   *  never decides whether to show. */
+  noMarginGate?: boolean;
 }
 
 export interface KbSearchHit {
@@ -292,7 +295,7 @@ export async function kbSearch(root: string, query: string, opts: KbSearchOption
   surfaced.sort((a, b) => a.tier - b.tier || b.score - a.score || (a.note.id < b.note.id ? -1 : 1));
 
   // Hook-mode gate: silent unless the best note clearly leads. See HOOK_MIN_MARGIN.
-  if (opts.strongOnly && surfaced.length && N >= HOOK_GATE_MIN_NOTES) {
+  if (opts.strongOnly && !opts.noMarginGate && surfaced.length && N >= HOOK_GATE_MIN_NOTES) {
     const margin = surfaced[0].score - (surfaced[1]?.score ?? 0);
     if (margin < HOOK_MIN_MARGIN) {
       if (!opts.noMissLog) logMetric(root, 'inject-log', { query: query.slice(0, 200), suppressed: true, top: surfaced[0].note.id, score: Math.round(surfaced[0].score * 10) / 10, margin: Math.round(margin * 100) / 100, carriers: surfaced[0].carriers });

@@ -6,6 +6,9 @@ Two local, instant MCP tools that answer "where does this live?" and "what is th
 - the `gs` tool — drill into one file: its symbols (with line ranges), who imports it, who calls each symbol, and name-related neighbors. This is the answer to "who uses this file / who calls this symbol" — not grep.
 
 ## Flow
+Pick by what you already know: the exact names → `find`; what you want to learn but not where it
+lives → the `kb_search` tool with a question (below); the file → `gs`.
+
 1. the `find` tool on a concept → pick the best path.
 2. the `gs` tool on that file → shape + who uses it.
 3. `Read` only for the implementation inside a method body.
@@ -45,9 +48,12 @@ one Read away. You meet it in three places:
 - **Auto-surfaced notes at the start of a turn** — notes whose names/files match your prompt, shown
   as title + gist + `→ open:` path. One matches → open its note file BEFORE searching the code.
   Your prompt's words are already searched; do not re-search them. Nothing surfaced → go to `find`.
-- **the `kb_search` tool** — a search engine over the notebook: ranked results, each with title,
-  freshness, and full body inline. Query it when your vocabulary changes mid-task (you found the real
-  symbol, file, or error string the prompt didn't contain). No hit → fall through to `find`.
+- **the `kb_search` tool** — ASK it a question in one sentence: what you want to know, in plain
+  words, plus the names you already know ("how does the keeper decide between patching and
+  rebuilding the index"). It returns the matching notes (title + freshness + note path + preview;
+  open the note file for the full body) AND the code files ranked for your question. Ask it mid-task
+  when you know WHAT you want to learn but not where it lives — before a grep hunt. Bare names work
+  too, but then `find` is the sharper tool.
 
 - **Before you EDIT a file, call the `kb_lookup` tool** with that exact `path` (and an optional
   `symbol`) — everything known at that address: the file's facets, every flow through it, lessons

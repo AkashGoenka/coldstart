@@ -32,6 +32,8 @@ import { KB_RAW_VERSION } from './raw-log.js';
 import { kbView } from './view.js';
 import { notifyEmbedder, repoCacheDir } from '../../hooks/embed-client.mjs';
 import { VIEW_TEMPLATE } from './view-template.js';
+import { kbAsk, renderAskPage } from './ask.js';
+import { getIndex, type BuildFn } from '../cli.js';
 
 function err(...args: unknown[]): void {
   process.stderr.write(args.join(' ') + '\n');
@@ -112,13 +114,13 @@ const USAGE = `usage: coldstart kb <verb>
   init                create the notebook skeleton in this repo
   migrate             verify the .raw format version`;
 
-export async function runKb(argv: string[]): Promise<number> {
+export async function runKb(argv: string[], buildIndex?: BuildFn): Promise<number> {
   const verb = argv[0];
   const { positional, flags } = parseKbArgs(argv.slice(1));
   const root = flags.root;
 
   switch (verb) {
-    case 'search': return cmdSearch(positional, flags);
+    case 'search': return cmdSearch(positional, flags, buildIndex);
     case 'lookup': return cmdLookup(positional, flags);
     case 'write': {
       const rc = await cmdWrite(positional, flags);
@@ -195,9 +197,31 @@ function requireNotebook(root: string): boolean {
   return false;
 }
 
-async function cmdSearch(words: string[], flags: KbFlags): Promise<number> {
+async function cmdSearch(words: string[], flags: KbFlags, buildIndex?: BuildFn): Promise<number> {
   const query = words.join(' ').trim();
-  if (!query) { err('usage: coldstart kb search <words...> — plain task words work; so do symbols and file names'); return 1; }
+  if (!query) { err('usage: coldstart kb search "<question>" — what you want to know, in plain words, plus the names you know'); return 1; }
+
+  // Agent-facing search (not the hook, not the gate's --ids): notes AND code files for a question (src/kb/ask.ts).
+  // This is the one kb reader that loads the code index: files can't be ranked without it. It READS the keeper's
+  // cache like find does (readers never build); --no-index keeps the old notes-only page.
+  if (!flags.hook && !flags.ids?.length && !flags.noIndex && buildIndex) {
+    await ensureKeeper(flags.root);
+    const notesIndex = notebookExists(flags.root) ? loadKbNotesIndex(flags.root) : null;
+    const index = await getIndex(flags.root, undefined, buildIndex, 'find');
+    const a = await kbAsk(flags.root, index, query, {
+      notesIndex, maxNotes: flags.max, excludeIds: flags.seen?.length ? new Set(flags.seen) : undefined,
+    });
+    for (const w of a.notes?.warnings ?? []) err(`[coldstart kb] ${w}`);
+    if (flags.json) {
+      out(JSON.stringify({
+        query, ms: a.ms, state: a.state,
+        notes: (a.notes?.hits ?? []).map((h) => ({ id: h.note.id, type: h.note.type, title: h.note.title, path: `.coldstart/notebook/notes/${h.note.id}.md`, anchors: h.stamped })),
+        files: a.files,
+      }, null, 2));
+    } else out(renderAskPage(a));
+    return 0;
+  }
+
   if (!notebookExists(flags.root)) {
     // Empty KB → no tax: tell the agent to go straight to find.
     out(`No notebook in this repo yet. Use \`coldstart find\` as usual.`);

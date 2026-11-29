@@ -830,6 +830,14 @@ async function main(): Promise<void> {
     const { runFind } = await import('./cli.js');
     process.exit(await runFind(process.argv.slice(3), buildIndex));
   }
+  // Hidden, eval-facing: the unified retrieval engine (src/retrieve/). No user-facing surface calls it yet.
+  if (process.argv[2] === 'retrieve') {
+    const { runRetrieve } = await import('./retrieve/cli.js');
+    const code = await runRetrieve(process.argv.slice(3), buildIndex);
+    const { settleWarm } = await import('./embedder/rerank.js');
+    await settleWarm();
+    process.exit(code);
+  }
   if (process.argv[2] === 'index') {
     const { runIndexPrep } = await import('./cli.js');
     process.exit(await runIndexPrep(process.argv.slice(3), buildIndex));
@@ -847,7 +855,7 @@ async function main(): Promise<void> {
   // Notebook KB — `kb search|write|status|lint|render|init|migrate`.
   if (process.argv[2] === 'kb') {
     const { runKb } = await import('./kb/cli.js');
-    process.exit(await runKb(process.argv.slice(3)));
+    process.exit(await runKb(process.argv.slice(3), buildIndex));
   }
 
   // Anything past this point is a flag-driven invocation: the background keeper

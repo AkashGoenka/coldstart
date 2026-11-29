@@ -574,3 +574,11 @@ describe('/repair-aliases command (retired)', () => {
     expect(() => removeRetiredCommand(files().claude)).not.toThrow();
   });
 });
+
+describe('init embedder question', () => {
+  it('Enter / 1 / yes install (the recommended default); 2 / n / no turn it off', async () => {
+    const { parseEmbedderAnswer } = await import('../src/init.js');
+    for (const a of ['', '1', 'y', 'yes', ' YES ', 'anything else']) expect(parseEmbedderAnswer(a)).toBe(true);
+    for (const a of ['2', 'n', 'no', ' No ']) expect(parseEmbedderAnswer(a)).toBe(false);
+  });
+});

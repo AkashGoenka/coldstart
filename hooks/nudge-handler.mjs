@@ -14,7 +14,10 @@
  *   2. EMPTY-SEARCH        — a grep/glob/shell-find returned nothing
  *                            => empty != absent; refine find or read what you have.
  *   3. NONFIND-SHELL-3     — 3 non-find search/shell calls since last find/Read/gs
- *                            => the spiral; go back to find or read.
+ *                            => the spiral; embedder installed → ask `kb search` a
+ *                            question (or find the exact name); else find or read.
+ *
+ * Every nudge that FIRES is logged (detector id) to .metrics/nudge-log.jsonl.
  *   3b. NO-NEW-EVIDENCE    — a grep/find CONFINED to files already in context
  *                            => re-checks surfaced data, can't reveal a new file.
  *                            Recall-safe: any call surfacing a new file is silent.
@@ -38,19 +41,30 @@
  * Ported 1:1 from find-nudge.py. Thresholds below are the same defaults.
  */
 
-import { readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, appendFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { canonicalFindKey } from "./canonical-find-key.mjs";
 import { normalizeColdstartCall } from "./coldstart-call.mjs";
 import { coChangeNudge } from "./cochange-nudge.mjs";
 import { bashContentRead } from "./evidence.mjs";
 import { findNudgeStatePath } from "./nudge-state-path.mjs";
+import { embedderDisabled } from "./embed-client.mjs";
 
-// hooks/ sits beside dist/ in both the repo and the published package.
-const KB_CLI = fileURLToPath(new URL("../dist/index.js", import.meta.url));
+/** One line per nudge that FIRED, beside the notebook's other metrics (stage-2 eval: follow rate = a `kb search`
+ *  within a few calls of a nudge that suggested it). Only when the repo already has a notebook: a log write must
+ *  never create `.coldstart/` in a repo that has none. Fail-open. */
+function logNudge(root, event) {
+  try {
+    if (!root || !existsSync(join(root, ".coldstart", "notebook", ".raw"))) return;
+    const dir = join(root, ".coldstart", "notebook", ".metrics");
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, "nudge-log.jsonl"), JSON.stringify({ ts: new Date().toISOString(), ...event }) + "\n");
+  } catch {
+    /* never fail a tool call on a log */
+  }
+}
 
 // ---- detector thresholds (tune freely) ----
 const FINDS_BEFORE_READ = 2; // (1) nudge to read after this many finds w/o a Read/gs
@@ -164,25 +178,6 @@ function grepPattern(cmd) {
     /(?:^|[;&|]\s*|\s)(?:grep|egrep|fgrep|rg|git\s+grep)\s+(?:-[\w=-]+\s+)*(?:"([^"]+)"|'([^']+)'|([^\s'"|;&-]\S*))/,
   );
   return m ? (m[1] || m[2] || m[3] || "").replace(/[\\^$.*+?()[\]{}]/g, " ").trim() : "";
-}
-
-/** Hit-gated notebook probe for the spiral nudge: ONE hook-mode kb search on
- *  what the agent is grepping for. Returns the top note's title, or null —
- *  and the nudge only mentions the notebook when a note actually exists
- *  (a generic "try the notebook" would be boilerplate steering; a hit is a
- *  report of fact). Fail-open and skipped entirely when there's no notebook. */
-function kbSpiralHit(root, pattern) {
-  try {
-    if (!pattern || !root || !existsSync(join(root, ".coldstart", "notebook", ".raw"))) return null;
-    const page = execFileSync(
-      "node", [KB_CLI, "kb", "search", "--hook", "--max", "1", "--root", root, pattern],
-      { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true },
-    );
-    const m = page.match(/^- \*\*(.+?)\*\*/m);
-    return m ? m[1] : null;
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -306,6 +301,7 @@ export default function handle(input) {
           "The page already ranks candidates and shows symbol + body lines WITH line numbers — " +
           "stop searching and READ the 1–2 most promising now. Refine the query only if a file's " +
           "actual contents send you elsewhere.",
+        "read-after-finds",
       ]);
     }
   } else if (isRead) {
@@ -332,6 +328,7 @@ export default function handle(input) {
         `\`${gsFile}\` just returned its method MENU — the \`--symbol\` name you passed isn't declared ` +
           "there. Pick a name from that menu, or `Read` the file. Re-calling `gs --symbol` with another " +
           "guessed name on the same file is the single most common wasted call — you already have the menu.",
+        "gs-reguess",
       ]);
     } else if (gsFile && counts[gsFile] >= GS_SLICE_CAP && !fired.includes(gsFile)) {
       // (5) GS-OVER-SLICE — sliced one file enough times; you have it.
@@ -343,6 +340,7 @@ export default function handle(input) {
           "`calls:`/`callers:` pointers, so you almost certainly have enough of THIS file. Answer from " +
           "what you have, `Read` it whole if you need lines BETWEEN symbols, or follow a pointer to a " +
           "DIFFERENT file. Stop re-slicing this one.",
+        "gs-over-slice",
       ]);
     }
   } else if (isNonfindShell && st.seen_find) {
@@ -361,23 +359,29 @@ export default function handle(input) {
           "The answer is in the results already in your context — RE-READ those (the find/gs page, the " +
           "files you opened) and answer the task now. Only search if you can name a genuinely NEW file, " +
           "identifier, or directory you have not yet covered.",
+        "no-new-evidence",
       ]);
     } else if (st.nonfind_streak >= NONFIND_SHELL_STREAK && !st.shell_fired) {
       // (3) generic spiral fallback — non-find streak, but nothing was re-checked
       st.shell_fired = true;
-      // Hit-gated notebook pointer: if the notebook already has a note on what
-      // the agent is hunting, say so — that note may END the hunt.
-      const noteTitle = kbSpiralHit(input.cwd, grepPattern(cmd));
+      // With the embedder installed, a QUESTION to kb search ranks files better than the agent's keywords
+      // (eval-ask1: 47 vs 41 of 70 grep/find moments in the top 3); without it, worse (36), so find stays the ask.
+      const ask = !embedderDisabled();
+      const pat = grepPattern(cmd);
       msgs.push([
         3,
         `${st.nonfind_streak} non-find search/shell calls since your last \`coldstart find\`/Read — ` +
-          "this is the spiral. `coldstart find` already body-scans the top files and ranks on filenames " +
-          "and symbols, not just body text. Add the missing term and re-run it, or Read a candidate you " +
-          "already have. Reserve grep for a literal body string you KNOW exists." +
-          (noteTitle
-            ? ` Also: the repo notebook has a note matching what you're grepping for — "${noteTitle}". ` +
-              `Fetch it first: \`coldstart kb search ${noteTitle.split(/\s+/).slice(0, 5).join(" ")}\`.`
-            : ""),
+          "this is the spiral. " +
+          (ask
+            ? "If you know WHAT you want to learn but not where it lives, ask it as a question: " +
+              `\`coldstart kb search "<what you want to know${pat ? ` about ${pat}` : ""}, in one sentence>"\` — it ` +
+              "returns past agents' notes AND the code files ranked for your question. If you know the exact name, " +
+              "`coldstart find <name>` instead, or Read a candidate you already have."
+            : "`coldstart find` already body-scans the top files and ranks on filenames and symbols, not just body " +
+              "text. Add the missing term and re-run it, or Read a candidate you already have.") +
+          " Reserve grep for a literal body string you KNOW exists.",
+        ask ? "spiral-ask" : "spiral",
+        pat,
       ]);
     }
   }
@@ -390,7 +394,13 @@ export default function handle(input) {
       "That search returned nothing. An empty result only tells you the term doesn't appear here — it is " +
         "not evidence the thing is absent. If you're grepping a specific FILE for an identifier, run " +
         "`coldstart gs <file> --symbol <token>` instead: it returns the body lines where the token appears " +
-        "(it greps in-tool), so you don't have to guess at spelling.",
+        "(it greps in-tool), so you don't have to guess at spelling." +
+        (!embedderDisabled()
+          ? " If you're hunting for WHERE something lives, ask it as a question instead: " +
+            '`coldstart kb search "<what you want to know, in one sentence>"` (notes + ranked code files).'
+          : ""),
+      embedderDisabled() ? "empty" : "empty-ask",
+      grepPattern(cmd),
     ]);
   }
 
@@ -429,6 +439,7 @@ export default function handle(input) {
           "certainly have enough.\n" +
           "4. Only if NO — name the single specific fact still missing, and make the next call target ONLY " +
           "that. Do not re-run a search whose results are already in your context.",
+        "checkpoint",
       ]);
     }
   }
@@ -438,7 +449,7 @@ export default function handle(input) {
   //     user message), deliberately not folded into `st` above, which the search
   //     detectors and the preguard's deny-key depend on.
   const coChange = coChangeNudge(input, key);
-  if (coChange) msgs.push([3, coChange]);
+  if (coChange) msgs.push([3, coChange, "co-change"]);
 
   // merge THIS call's evidence into the store (after novelty was computed above)
   if (scope.size > 0) {
@@ -455,6 +466,11 @@ export default function handle(input) {
 
   if (msgs.length) {
     msgs.sort((a, b) => a[0] - b[0]);
+    const [, , detector = "", pattern = ""] = msgs[0];
+    logNudge(input.cwd, {
+      session: sid, agent: aid || "main", detector, tool, pattern: String(pattern).slice(0, 200),
+      suggestsKbSearch: /coldstart kb search/.test(msgs[0][1]), call: st.total,
+    });
     return {
       hookSpecificOutput: {
         hookEventName: "PostToolUse",

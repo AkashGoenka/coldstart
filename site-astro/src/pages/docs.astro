@@ -65,7 +65,7 @@ const techArticleJsonLd = {
 <span class="ln"><span class="c-prompt">$</span> <span class="c-cmd">coldstart init</span>   <span class="c-dim"># coldstart.md + client wiring + notebook + hooks + warm-up</span></span>
         </div>
       </div>
-      <p style="margin-top:22px"><code>init</code> asks two things — the <b>experience</b> and the <b>client</b> — then writes the coldstart guidance where that client will read it, creates the notebook, and registers the navigation and notebook hooks. It indexes the repo before it exits, so your first <code>find</code> is instant instead of racing a half-built index. A few seconds, once.</p>
+      <p style="margin-top:22px"><code>init</code> asks three things: the <b>experience</b>, the <b>client</b>, and whether to install the <b>embedder</b> (highly recommended). Then it writes the coldstart guidance where that client will read it, creates the notebook, and registers the navigation and notebook hooks. It indexes the repo before it exits, so your first <code>find</code> is instant instead of racing a half-built index. A few seconds, once. It ends with a status block: whether the index is ready, and how far the embedder has got on this repo (embedding carries on in the background).</p>
 
       <h3>What it writes, per client</h3>
       <div class="flags">
@@ -79,6 +79,7 @@ const techArticleJsonLd = {
       <div class="flags">
         <div class="flag-row"><span class="fk">--experience cli|mcp</span><span class="fv">The surface to wire. <b>cli</b> is the fast path; <b>mcp</b> also writes an MCP server entry.</span></div>
         <div class="flag-row"><span class="fk">--client NAME</span><span class="fv"><b>claude</b>, <b>cursor</b>, <b>codex</b>, or <b>other</b>. Determines which config files get wired.</span></div>
+        <div class="flag-row"><span class="fk">--embedder / --no-embedder</span><span class="fv">Answer the embedder question without being asked. The embedder is a local model that ranks notes and code files by meaning, so <code>kb search</code> can answer questions. It applies to every repo on the machine; <b>--no-embedder</b> turns it off everywhere.</span></div>
         <div class="flag-row"><span class="fk">--commit-notebook</span><span class="fv">Opt in to committing the notebook <code>.raw</code> logs so the team can share it. Private by default — see <a href="/docs/notebook/#sharing">Sharing</a>.</span></div>
       </div>
       <h3>Upgrading and removing</h3>

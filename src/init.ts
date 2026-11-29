@@ -37,6 +37,8 @@ import { ensureKeeper, waitForKeeperCache } from './keeper.js';
 import { initSkeleton, logMetric } from './kb/store.js';
 import { CAPTURE_SENTINEL } from '../hooks/capture-sentinel.mjs';
 import { disabledFlagPath, enabledFlagPath } from '../hooks/embed-recipe.mjs';
+import { embedderDisabled, embedderOff, notifyEmbedder, request as embedRequest } from '../hooks/embed-client.mjs';
+import { getCacheDir } from './cache/disk-cache.js';
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -1092,6 +1094,45 @@ function parseClient(v: string | undefined): Client | undefined {
   return undefined;
 }
 
+/** Init's embedder answer: Enter / 1 / y / yes → install (the recommended default); 2 / n / no → off. */
+export function parseEmbedderAnswer(v: string): boolean {
+  const s = v.trim().toLowerCase();
+  return !(s === '2' || s === 'n' || s === 'no');
+}
+
+/** Machine-wide embedder flags. Off = the kill switch (also stops the recall gate's note embeddings, which need no
+ *  opt-in): a "No" that still downloaded the model on the first prompt would not mean No. */
+function setEmbedder(on: boolean): void {
+  const off = disabledFlagPath(), en = enabledFlagPath();
+  fs.mkdirSync(path.dirname(off), { recursive: true });
+  if (on) { fs.rmSync(off, { force: true }); fs.writeFileSync(en, 'enabled by `coldstart init`\n'); }
+  else { fs.writeFileSync(off, 'disabled by `coldstart init`\n'); fs.rmSync(en, { force: true }); }
+}
+
+/** The embedder line of init's status block: this repo's vectors, read from the daemon (started here if needed). */
+async function embedderStatusLine(cwd: string): Promise<string> {
+  if (embedderOff()) return 'off (turn on: `coldstart init --embedder`)';
+  if (embedderDisabled()) return 'not installed: notes only, no code-file ranking (`coldstart init --embedder`)';
+  // Registers this repo and starts the daemon: a re-init saves no new index, so nothing else would wake it.
+  await notifyEmbedder('sketches-saved', cwd, getCacheDir(cwd)).catch(() => null);
+  const root = path.resolve(cwd);
+  let st: any = null;
+  for (let i = 0; i < 10; i++) {
+    st = await embedRequest({ op: 'status' }, { connectMs: 200, budgetMs: 500 });
+    if (st?.repos?.[root]) break;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  if (!st) return 'installed · starting in the background (`coldstart embed status`)';
+  const m = st.model ?? {};
+  const model = m.status === 'downloading' && m.total
+    ? `model downloading ${Math.round((m.have ?? 0) / 1048576)}/${Math.round(m.total / 1048576)} MB`
+    : `model ${m.status ?? 'loading'}`;
+  const r = st.repos?.[root];
+  const done = !!r && r.total > 0 && r.done >= r.total;
+  const repo = r ? `this repo ${r.done}/${r.total} vectors${done ? ' (done)' : ''}` : 'this repo queued';
+  return `installed · ${model} · ${repo}${done ? '' : ' · continues in the background (`coldstart embed status`)'}`;
+}
+
 export async function runInit(): Promise<void> {
   const cwd = process.cwd();
   const argv = process.argv.slice(3); // tokens after `init`
@@ -1101,15 +1142,11 @@ export async function runInit(): Promise<void> {
   // Storage default is private (notebook gitignored); --commit-notebook opts in
   // to committing .raw so the notebook can be shared with the team.
   const commitNotebook = argv.includes('--commit-notebook');
-  // Embedder daemon opt-out is per MACHINE (one daemon serves every repo): --no-embedder writes the flag,
-  // --embedder removes it, plain init leaves it alone. (docs/embedder-daemon-design.md Decision 3)
-  if (argv.includes('--no-embedder') || argv.includes('--embedder')) {
-    const flag = disabledFlagPath();
-    const on = enabledFlagPath();
-    fs.mkdirSync(path.dirname(flag), { recursive: true });
-    if (argv.includes('--no-embedder')) { fs.writeFileSync(flag, 'disabled by `coldstart init --no-embedder`\n'); fs.rmSync(on, { force: true }); }
-    else { fs.rmSync(flag, { force: true }); fs.writeFileSync(on, 'enabled by `coldstart init --embedder`\n'); } // opt-in while unverified
-  }
+  // The embedder is per MACHINE (one daemon serves every repo). --embedder / --no-embedder decide it without asking;
+  // otherwise an interactive init asks (step 3 below); a non-interactive one leaves it as it is.
+  // (docs/embedder-daemon-design.md Decision 3)
+  let embedder: boolean | undefined =
+    argv.includes('--no-embedder') ? false : argv.includes('--embedder') ? true : undefined;
 
   out('');
   out('coldstart init');
@@ -1140,7 +1177,22 @@ export async function runInit(): Promise<void> {
     client = parseClient(await ask('Choose [1/2/3/4]: ')) ?? 'other';
   }
 
+  if (embedder === undefined && process.stdin.isTTY) {
+    const now = embedderOff() ? 'off' : embedderDisabled() ? 'not installed' : 'installed';
+    out('');
+    out(`Install the embedder? (highly recommended)  [this machine: ${now}]`);
+    out('');
+    out('  1  Yes (recommended)  — a local model (downloaded once, runs in the background) ranks notes');
+    out('                          and code files by meaning, so `kb search` can answer questions');
+    out('  2  No                 — keyword ranking only; turn it on later with `coldstart init --embedder`');
+    out('');
+    out('  Applies to every repo on this machine.');
+    out('');
+    embedder = parseEmbedderAnswer(await ask('Choose [1/2]: '));
+  }
+
   rl.close();
+  if (embedder !== undefined) setEmbedder(embedder);
   out('');
 
   switch (client) {
@@ -1190,6 +1242,11 @@ export async function runInit(): Promise<void> {
   } else {
     out('Still indexing (large repo) — it will finish in the background.');
   }
+
+  out('');
+  out('Status');
+  out(`  Index      ${waited === 'ready' ? 'ready' : waited === 'no-keeper' ? 'not built yet (builds on the first lookup)' : 'building in the background (`coldstart status`)'}`);
+  out(`  Embedder   ${await embedderStatusLine(cwd)}`);
 
   out('');
   out(DIVIDER);
