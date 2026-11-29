@@ -7,7 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-11-30
+
+coldstart now orients the agent before it starts digging: matching notes and files at the prompt,
+nudges while it works, and a skill that seeds a fresh notebook. **After upgrading, re-run
+`coldstart init` in each repo**: it wires the new hooks, writes the seed skill, updates the agent
+guidance, and asks whether to install the local embedding model. On Codex, trust the changed hooks
+in a terminal `codex` session, or Codex skips them silently.
+
+### Added
+- **`/seed-notes` skill** (`$seed-notes` on Codex). A one-time multi-agent run that maps the
+  repo's main mechanisms and writes the first notes: file notes for the files that matter, flows
+  for how they connect, and an overview. A final pass re-checks every "always", "only" and
+  default claim against the code. `init` writes it to `.claude/skills/seed-notes/` (Claude Code),
+  `.agents/skills/seed-notes/` (Codex) and `.cursor/commands/seed-notes.md` (Cursor); `unwire`
+  removes it. Seeding a large codebase can cost quite a lot of tokens, so the agent asks before
+  starting unless you asked for the seed yourself.
+- **`kb search` answers questions.** `coldstart kb search "<question>"` (and MCP `kb_search`)
+  returns the matching notes, then the code files ranked for the question with what each defines.
+  Bare names still work, but `find` is the sharper tool for them.
+- **An optional local embedding model.** `coldstart init` asks whether to install it
+  (`--embedder` / `--no-embedder` answer without asking; the setting applies to every repo on the
+  machine). It ranks notes by meaning and re-orders the top of `find`'s file list for questions
+  phrased in words. It embeds one line per file (the path and the names the file declares), never
+  file bodies or vendored code, and runs in a background process on your machine. No LLM calls,
+  no API key. Without it, everything falls back to keyword matching with the same output.
+- **`coldstart embed status`** lists every repo the embedding model has worked on, with the
+  current project first and marked.
+
+### Changed
+- **Prompt-time recall picks one of three moves per prompt**, the same on every host:
+  **show** matching notes (and, with the embedding model, files) on the first prompt of a
+  session, after a compaction, or on a new topic; **hint** with one line pointing at
+  `kb search` on a follow-up that matches an unseen note; stay **silent** on a short
+  continuation. This replaces the learned gate. Notes the agent already has (shown, opened or
+  written this session) are skipped. Every decision is logged to `.metrics/recall-log.jsonl`.
+- **Recall reads its per-note facts from Codex and Cursor transcripts too**, not only Claude
+  Code's.
+- **The search-spiral nudge suggests a `kb search` question** when the embedding model is
+  installed.
+- **Hook messages name the surface your repo uses** (CLI commands or MCP tools), recorded by
+  `init` in `.coldstart/surface.json`.
+- **`/capture-notes` and `/repair-notes` are user-only on Claude Code**
+  (`disable-model-invocation`), so they no longer take up the agent's context.
+
 ### Fixed
+- **Cursor ran every coldstart hook twice**, because it also executes `.claude/settings.json`
+  hooks. The Claude hooks now step aside when Cursor calls them, and Cursor compaction reaches
+  recall.
+- **Notes written on a machine without the embedding model never reached it.** `kb write` now
+  notifies the background embedder without needing the opt-in, and an edited note or file
+  reuses its last vector until the new one is ready.
+- **`coldstart embed status` never marked the current project on Windows.**
 - **`find` was slow on large repos, so prompt-time file injection timed out there.** The body
   search ran one repo-wide ripgrep per query term, four at a time, and those parallel scans slowed
   each other down badly on a big checkout: a 13-term query took about 10 s on a 16k-file Java repo,
