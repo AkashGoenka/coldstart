@@ -164,6 +164,25 @@ describe('notes + recall', () => {
     expect(again.hintedIds).not.toContain('note-a');
   });
 
+  it('Cursor follow-up: a note read in the transcript is "already has" and not hinted, until a compaction resets it', async () => {
+    const tp = path.join(root, 'cursor-transcript.jsonl');
+    fs.writeFileSync(tp, [
+      JSON.stringify({ role: 'user', message: { content: [{ type: 'text', text: `<timestamp>Sunday, Nov 29, 2099, 10:00 PM (UTC+5:30)</timestamp>\n<user_query>\n${Q}\n</user_query>` }] } }),
+      JSON.stringify({ role: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { path: path.join(root, '.coldstart/notebook/notes/note-a.md') } }, { type: 'text', text: 'Read it.' }] } }),
+    ].join('\n'));
+    const before = await recall(root, null, { prompt: Q, host: 'cursor', transcriptPath: tp, memory: after(1) });
+    const factsA = (r: typeof before) => (r.log.candidates as any[]).find((c) => c.id === 'note-a')?.facts;
+    expect(factsA(before)).toMatchObject({ opened: 1, justComp: 0 });
+    expect(before.hintedIds).not.toContain('note-a');
+    // summarise leaves no marker in Cursor's transcript; the seen state's compaction time (recall-compact.mjs) does
+    // 2099: the fixture notes are created NOW, so a past session would count them all as written this session
+    const compactedAt = Date.parse('2099-11-29T16:35:00Z'); // 22:05 IST, after the read
+    fs.rmSync(path.join(root, '.coldstart/notebook/.metrics/recall-log.jsonl'));
+    const after_ = await recall(root, null, { prompt: Q, host: 'cursor', transcriptPath: tp, compactedAt, memory: after(1) });
+    expect(factsA(after_)).toMatchObject({ opened: 0, justComp: 1 });
+    expect(after_.hintedIds).toContain("note-a");
+  });
+
   it('new topic mid-session (few known key terms): shows, like orient', async () => {
     const r = await recall(root, null, { prompt: Q, host: 'cursor', memory: after(4, [['watcher', 'debounce', 'race']]) });
     expect(r.action).toBe('show');

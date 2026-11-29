@@ -38,11 +38,11 @@ export const NOTES_FRAMING = notesFraming("cli");
 
 /**
  * @param {{ cli: string, root: string, host: "claude"|"codex"|"cursor", session?: string, prompt: string,
- *           transcriptPath?: string, seen?: string[], memory?: object, log?: (m: string) => void }} o
+ *           transcriptPath?: string, seen?: string[], memory?: object, compactedAt?: number, log?: (m: string) => void }} o
  * @returns {Promise<{ action: string, notesPage: string, noteIds: string[], hint: string, filesBlock: string,
  *                     files: string[], memory: object } | null>}
  */
-export function runRecall({ cli, root, host, session, prompt, transcriptPath, seen, memory, log }) {
+export function runRecall({ cli, root, host, session, prompt, transcriptPath, seen, memory, compactedAt, log }) {
   const t0 = Date.now();
   // nothing to show (no notebook, and files need the embedder) → no child process at all
   if (!existsSync(join(root, ".coldstart", "notebook", ".raw")) && embedderDisabled()) return Promise.resolve(null);
@@ -60,7 +60,7 @@ export function runRecall({ cli, root, host, session, prompt, transcriptPath, se
           } catch { log?.("recall: bad json"); done(null); }
         });
       child.stdin?.on("error", () => {});
-      child.stdin?.end(JSON.stringify({ root, host, session, prompt, transcriptPath, seen, memory }));
+      child.stdin?.end(JSON.stringify({ root, host, session, prompt, transcriptPath, seen, memory, compactedAt }));
     } catch (e) { log?.(`recall spawn failed: ${e}`); done(null); }
   });
 }

@@ -53,6 +53,10 @@ export interface RecallRequest {
   /** The host's transcript (Claude JSONL, Codex rollout, Cursor agent transcript): per-note facts and the previous
    *  exchange are read from it. Absent → facts null, no previous exchange. */
   transcriptPath?: string;
+  /** ms epoch of this session's last compaction, from the seen state (recall-compact.mjs → resetSeen). Added as a
+   *  compact event: Cursor's transcript records none (summarise rewrites the file in place), and on the other hosts
+   *  it duplicates the transcript's own marker harmlessly. */
+  compactedAt?: number;
   /** note ids this session was already shown or wrote (hooks/recall-seen.mjs) */
   seen?: string[];
   memory?: RecallMemory;
@@ -199,6 +203,10 @@ export async function recall(root: string, index: CodebaseIndex | null, req: Rec
       try { tx = parseHostTranscript(req.host, readTranscriptFile(req.transcriptPath), root); } catch { /* facts stay empty */ }
       const last = tx.turns.at(-1);
       if (last && !last.reply && last.prompt.trim() === text.trim()) tx.turns.pop();
+    }
+    if (req.compactedAt && req.compactedAt > 0) {
+      tx.events.push({ ts: new Date(req.compactedAt).toISOString(), kind: 'compact' });
+      tx.events.sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
     }
   }
   const lastC = tx?.events.filter((e) => e.kind === 'compact').at(-1)?.ts ?? '';

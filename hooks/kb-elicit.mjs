@@ -36,6 +36,7 @@ import { fileURLToPath } from "node:url";
 import { existsSync, writeFileSync, appendFileSync, readFileSync, readdirSync, statSync } from "node:fs";
 
 import { extractEvidence, segmentStats } from "./evidence.mjs";
+import { yieldToCursor } from "./host-guard.mjs";
 import { initialState, step } from "./trigger.mjs";
 import { loadIgnore } from "./ignore.mjs";
 import { buildCapturePayload, worklistJsonPath } from "./capture-payload.mjs";
@@ -294,6 +295,10 @@ if (process.argv.includes("--manual")) {
   try {
     const cwd = String(input.cwd || "");
     setLogRoot(process.env.CLAUDE_PROJECT_DIR || cwd);
+
+    // Cursor also runs .claude/settings.json hooks: its own cursor-kb-elicit.mjs steps this session's trigger
+    // (host-guard.mjs); two writers on one trigger state, one of them evidence-blind, corrupt it.
+    if (yieldToCursor(input, "cursor-kb-elicit.mjs")) { log("SKIP cursor-runs-its-own-capture"); process.exit(0); }
 
     // Guard 1: already inside a hook-induced continuation → let it stop.
     if (input.stop_hook_active === true) { log("SKIP stop_hook_active"); process.exit(0); }

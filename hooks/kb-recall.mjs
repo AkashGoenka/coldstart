@@ -38,6 +38,7 @@ import { readSeen, writeSeen } from "./recall-seen.mjs";
 import { resetEditTrack } from "./cochange-nudge.mjs";
 // Prompt-time recall (notes + files, one engine, decision matrix): shared by all three hosts.
 import { runRecall, recallBlock } from "./recall-run.mjs";
+import { yieldToCursor } from "./host-guard.mjs";
 
 // hooks/ sits beside dist/ in both the repo and the published package.
 const CLI = fileURLToPath(new URL("../dist/index.js", import.meta.url));
@@ -81,6 +82,10 @@ process.on("unhandledRejection", (e) => { log(`unhandled ${e?.stack || e}`); pro
     // into e.g. ~/.claude/…/memory must neither miss the repo nor be treated as one.
     const root = hookRepoRoot(String(input.cwd || process.cwd() || ""));
     setLogRoot(root);
+    // TEMP 2026-11-29: verify which fields Cursor sends a Claude-wired hook (remove once host-guard is confirmed live)
+    log(`input keys=${Object.keys(input).sort().join(",")}`);
+    // Cursor also runs .claude/settings.json hooks: its own cursor-kb-recall.mjs handles this prompt (host-guard.mjs)
+    if (yieldToCursor(input, "cursor-kb-recall.mjs")) { log("SKIP cursor-runs-its-own-recall"); process.exit(0); }
 
     const sid = String(input.session_id || "").replace(/[^\w-]/g, "");
     // A new user message ends the previous task, so the co-change nudge's edit
@@ -99,7 +104,7 @@ process.on("unhandledRejection", (e) => { log(`unhandled ${e?.stack || e}`); pro
     const prompt = recallQuery(input.prompt, MAX_QUERY_CHARS);
     const seen = readSeen(sid, root, log);
     const r = prompt
-      ? await runRecall({ cli: CLI, root, host: "claude", session: sid, prompt, transcriptPath: input.transcript_path, seen: seen.ids, memory: seen.recall, log })
+      ? await runRecall({ cli: CLI, root, host: "claude", session: sid, prompt, transcriptPath: input.transcript_path, seen: seen.ids, memory: seen.recall, compactedAt: seen.since, log })
       : null;
     // Record what this page hands over BEFORE the size guards can trim it — a note the agent was shown is seen.
     // The matrix's memory (prompt count, recent key terms, hinted ids) advances on every prompt, shown or not.
