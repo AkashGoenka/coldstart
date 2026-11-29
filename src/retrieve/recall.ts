@@ -142,11 +142,15 @@ function alreadyHas(c: RecallCandidate): boolean {
 
 /** THE DECISION MATRIX. Pure: (prompt row, ranked unseen candidates) → one action for this prompt. */
 export function decide(c: PromptContext, candidates: RecallCandidate[]): RecallDecision {
-  if (c.prompts === 0) return { action: 'show', ids: candidates.slice(0, RECALL_MAX_NOTES).map((x) => x.id), rule: 'orient' };
+  // A show never repeats what the agent already has (opened / wrote / read the file a file note is about): recall is
+  // the one surface coldstart pushes unasked, so a note already in context is pure tax. Nothing left → silent.
+  const show = (rule: string): RecallDecision => {
+    const ids = candidates.filter((x) => !alreadyHas(x)).slice(0, RECALL_MAX_NOTES).map((x) => x.id);
+    return ids.length ? { action: 'show', ids, rule } : { action: 'silent', ids: [], rule: `${rule}:nothing-new` };
+  };
+  if (c.prompts === 0) return show('orient');
   if (c.terse) return { action: 'silent', ids: [], rule: 'terse-follow-up' };
-  if (c.overlap !== null && c.overlap < NEW_TOPIC_OVERLAP) {
-    return { action: 'show', ids: candidates.slice(0, RECALL_MAX_NOTES).map((x) => x.id), rule: 'new-topic' };
-  }
+  if (c.overlap !== null && c.overlap < NEW_TOPIC_OVERLAP) return show('new-topic');
   const hinted = new Set(c.hinted);
   const fresh = candidates.filter((x) => !hinted.has(x.id) && !alreadyHas(x)).slice(0, HINT_MAX);
   if (!fresh.length) return { action: 'silent', ids: [], rule: 'follow-up:nothing-new' };

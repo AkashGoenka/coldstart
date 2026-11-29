@@ -208,6 +208,13 @@ describe('notes + recall', () => {
     expect(decide(ctx({}), [c('a', 'file', { ...f, opened: 1 }), c('b', 'file', { ...f, files: 1 })])).toMatchObject({ action: 'silent' });
     expect(decide(ctx({}), [c('fl', 'flow', { ...f, files: 1 })])).toMatchObject({ action: 'hint', ids: ['fl'] });
     expect(decide(ctx({ hinted: ['a'] }), [c('a')])).toMatchObject({ action: 'silent', rule: 'follow-up:nothing-new' });
+    // a show skips what the agent already has, and with nothing left it is silent (orient and new topic alike)
+    const had = c('a', 'file', { ...f, opened: 1 });
+    expect(decide(ctx({ overlap: 0.1 }), [had, c('b'), c('fl', 'flow', { ...f, files: 1 })])).toMatchObject({ action: 'show', ids: ['b', 'fl'] });
+    expect(decide(ctx({ overlap: 0.1 }), [had])).toMatchObject({ action: 'silent', rule: 'new-topic:nothing-new' });
+    expect(decide(ctx({ prompts: 0 }), [c('w', 'file', { ...f, written: 1 })])).toMatchObject({ action: 'silent', rule: 'orient:nothing-new' });
+    // a note hinted earlier can still be SHOWN when the topic changes
+    expect(decide(ctx({ overlap: 0.1, hinted: ['b'] }), [c('b')])).toMatchObject({ action: 'show', ids: ['b'] });
   });
 
   it('promptContext / orientMoment: overlap is judged only with history and >= 3 key terms', () => {

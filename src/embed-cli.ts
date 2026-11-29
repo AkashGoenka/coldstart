@@ -3,15 +3,42 @@
  * status: daemon pid / memory / model / idle exit + per-repo % done. Falls back to the last state.json the
  * daemon wrote when it isn't running. stop: a socket message (Windows has no graceful SIGTERM).
  */
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, existsSync } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
+import { findRepoRoot } from '../hooks/elicit-core.mjs';
 import { request, embedderDisabled } from '../hooks/embed-client.mjs';
 import { embedderHome } from '../hooks/embed-recipe.mjs';
 
 const mb = (b: number) => `${(b / 1048576).toFixed(0)} MB`;
 const ago = (t: number) => { const s = Math.round((Date.now() - t) / 1000); return s < 90 ? `${s}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`; };
 
-export function formatStatus(st: any, live: boolean): string {
+/** Daemon status words → what they mean to a reader. */
+const STATUS_WORDS: Record<string, string> = {
+  'no-sketches': 'nothing to embed yet (no notes or code sketches found)',
+};
+
+export interface StatusView {
+  /** where the command runs: its repo is listed first and marked as the current project */
+  cwd?: string;
+  /** a repo whose directory is gone is hidden (and counted), never shown as done */
+  exists?: (dir: string) => boolean;
+  /** the current project's repo root when it is a coldstart repo the daemon has no entry for */
+  currentRoot?: string;
+  bold?: boolean;
+}
+
+/** The repo root the daemon tracks that contains `cwd` (deepest wins), or ''. */
+export function currentRepo(roots: string[], cwd: string): string {
+  const c = resolve(cwd);
+  return roots.filter((r) => c === r || c.startsWith(r.endsWith(sep) ? r : r + sep)).sort((a, b) => b.length - a.length)[0] ?? '';
+}
+
+/**
+ * One daemon serves every repo on the machine (like `docker ps`, the list is the machine's), so all repos are listed;
+ * the one the command runs in comes first, marked "(current project)" — and when the daemon has no entry for it, a
+ * line says so, so "why are the others embedded and not mine" has an answer on screen.
+ */
+export function formatStatus(st: any, live: boolean, view: StatusView = {}): string {
   const lines: string[] = [];
   if (live) {
     const m = st.model ?? {};
@@ -21,10 +48,23 @@ export function formatStatus(st: any, live: boolean): string {
   } else {
     lines.push(`embedder: not running${st ? ` (last seen ${ago(st.lastActivityAt ?? st.startedAt)} ago)` : ''} — starts on the next index save or prompt`);
   }
-  for (const [root, r] of Object.entries<any>(st?.repos ?? {})) {
-    const pct = r.total ? Math.floor((100 * r.done) / r.total) : 0;
-    lines.push(`  ${root}  ${r.status}  ${r.done}/${r.total} (${pct}%)${r.queued ? ` · ${r.queued} queued` : ''}`);
+  const exists = view.exists ?? (() => true);
+  const all = Object.entries<any>(st?.repos ?? {});
+  const kept = all.filter(([root]) => exists(root));
+  const cur = view.cwd ? currentRepo(kept.map(([r]) => r), view.cwd) : '';
+  const mark = (s: string) => (view.bold ? `\x1b[1m${s}\x1b[22m` : s);
+  const ordered = cur ? [...kept.filter(([r]) => r === cur), ...kept.filter(([r]) => r !== cur)] : kept;
+  if (!cur && view.currentRoot) {
+    lines.push(mark(`  ${view.currentRoot}  not embedded yet  (current project)`) + ' — starts on the next index save or prompt here');
   }
+  for (const [root, r] of ordered) {
+    const pct = r.total ? Math.floor((100 * r.done) / r.total) : 0;
+    const what = STATUS_WORDS[r.status] ?? `${r.status}  ${r.done}/${r.total} (${pct}%)`;
+    const line = `  ${root}  ${what}${r.queued ? ` · ${r.queued} queued` : ''}`;
+    lines.push(root === cur ? mark(`${line}  (current project)`) : line);
+  }
+  const gone = all.length - kept.length;
+  if (gone) lines.push(`  (${gone} repo(s) no longer on disk, not shown)`);
   if (st?.failures) lines.push(`  ${st.failures} embed failure(s) — see ${join(embedderHome(), 'embedder.log')}`);
   return lines.join('\n');
 }
@@ -36,7 +76,10 @@ export async function runEmbed(args: string[]): Promise<number> {
     const live = await request({ op: 'status' }, { connectMs: 300, budgetMs: 1000 });
     let st = live;
     if (!st) { try { st = JSON.parse(readFileSync(join(embedderHome(), 'state.json'), 'utf8')); } catch { st = null; } }
-    process.stdout.write(formatStatus(st, !!live) + '\n');
+    const cwd = process.cwd();
+    process.stdout.write(formatStatus(st, !!live, {
+      cwd, exists: existsSync, currentRoot: findRepoRoot(cwd) || undefined, bold: !!process.stdout.isTTY && !process.env.NO_COLOR,
+    }) + '\n');
     return 0;
   }
   if (sub === 'stop') {
