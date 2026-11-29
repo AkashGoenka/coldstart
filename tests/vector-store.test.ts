@@ -257,3 +257,49 @@ describe("cross-process", () => {
     }
   }, 30000);
 });
+
+// An edited note / a file whose symbols changed has a NEW key the daemon hasn't embedded yet: readers use the
+// newest vector stored for the same kind+id until it does (2026-11-29: 5 edited notes fell to the BM25 tail on a
+// session's first prompt). The sweep must not delete that fallback while the new text is still unembedded.
+describe("getWithFallback", () => {
+  const as = (i: number, id: string, day = 1) => ({ ...row(i), id, day });
+  it("exact key wins; a missing key falls back to the newest vector of the same id; unknown ids get nothing", () => {
+    const w = W();
+    w.append([as(1, "a.ts", 1)]); w.append([as(2, "a.ts", 3)]); w.append([as(3, "b.ts", 1)]);
+    const got = Rd().getWithFallback([
+      { key: key(3), kind: "file", id: "b.ts" },  // exact
+      { key: key(9), kind: "file", id: "a.ts" },  // edited → newest old vector (key 2, day 3)
+      { key: key(8), kind: "file", id: "new.ts" }, // brand new → none
+      { key: key(7), kind: "note", id: "a.ts" },  // same id, other kind → none
+    ]);
+    expect(got.get(key(3))).toMatchObject({ fallback: false });
+    expect(got.get(key(9))?.fallback).toBe(true);
+    expect(same(got.get(key(9))?.vec, vecFor(key(2)))).toBe(true);
+    expect(got.has(key(8))).toBe(false);
+    expect(got.has(key(7))).toBe(false);
+  });
+  it("same lastSeenDay → the later-appended vector is the fallback", () => {
+    const w = W(); w.append([as(1, "a.ts", 2)]); w.append([as(2, "a.ts", 2)]);
+    expect(same(Rd().getWithFallback([{ key: key(9), kind: "file", id: "a.ts" }]).get(key(9))?.vec, vecFor(key(2)))).toBe(true);
+  });
+});
+
+describe("sweep keeps the fallback while the new text is unembedded", () => {
+  const as = (i: number, id: string, day = 1) => ({ ...row(i), id, day });
+  it("keeps the newest old vector of a current id whose current key isn't stored; drops deleted ids", () => {
+    const w = W();
+    w.append([as(1, "a.ts"), as(2, "a.ts"), as(3, "gone.ts"), ...range(10, 12).map((i) => as(i, `k${i}`))]);
+    // today: a.ts edited (current key 9, not stored yet), gone.ts deleted, k10/k11 unchanged
+    const cur = new Set([key(9), key(10), key(11)]);
+    const res = w.maybeSweep({ today: 60, currentKeys: cur, currentIds: new Set(["file\0a.ts", "file\0k10", "file\0k11"]) });
+    expect(res.compacted).toBe(true);
+    expectAll(w, [2, 10, 11]);       // key 2 = a.ts's newest old vector, kept as its fallback
+    expectNone(w, [1, 3]);           // older a.ts vector and the deleted file go
+  });
+  it("once the new key is stored, the old vector is ordinary dead weight", () => {
+    const w = W();
+    w.append([as(1, "a.ts"), as(2, "b.ts"), as(3, "c.ts")]); w.append([as(9, "a.ts", 60)]);
+    w.maybeSweep({ today: 60, currentKeys: new Set([key(9)]), currentIds: new Set(["file\0a.ts"]) });
+    expectAll(w, [9]); expectNone(w, [1]);
+  });
+});

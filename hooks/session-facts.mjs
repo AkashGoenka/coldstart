@@ -52,14 +52,22 @@ export function readActiveNotes(root) {
   return out;
 }
 
-/** Active notes with their stored vector. `missing` = notes the daemon has not embedded yet (new or edited). */
+/** Active notes with their stored vector. An EDITED note the daemon hasn't re-embedded yet uses its previous vector
+ *  (`fallback: true`, counted in `stale`); `missing` = notes with no vector at all (new since the last embed). */
 export function notesWithVectors(root, cacheDir = repoCacheDir(root)) {
   const notes = readActiveNotes(root);
   const keys = notes.map((n) => embedKey("note_doc", n.text));
-  const got = openReader(vectorsDir(cacheDir), { recipe: RECIPE, dim: DIM }).get(keys);
+  const got = openReader(vectorsDir(cacheDir), { recipe: RECIPE, dim: DIM })
+    .getWithFallback(notes.map((n, i) => ({ key: keys[i], kind: "note", id: n.id })));
   const ready = [], missing = [];
-  notes.forEach((n, i) => { const vec = got.get(keys[i]); if (vec) ready.push({ ...n, vec }); else missing.push(n); });
-  return { ready, missing };
+  let stale = 0;
+  notes.forEach((n, i) => {
+    const g = got.get(keys[i]);
+    if (!g) { missing.push(n); return; }
+    if (g.fallback) stale++;
+    ready.push({ ...n, vec: g.vec, ...(g.fallback ? { fallback: true } : {}) });
+  });
+  return { ready, missing, stale };
 }
 
 // ---------------------------------------------------------------- transcript

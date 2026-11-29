@@ -41,6 +41,7 @@
  * Ported 1:1 from find-nudge.py. Thresholds below are the same defaults.
  */
 
+import { phrases } from "./surface.mjs";
 import { readFileSync, writeFileSync, renameSync, existsSync, mkdirSync, appendFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -268,6 +269,7 @@ export default function handle(input) {
   // it the files, and it still needs the anti-grep-spiral coverage (the q23 case).
   if (isGs || isKb) st.seen_find = true;
   const msgs = []; // [priority, text]; lower priority number = more urgent, wins
+  const say = phrases(input.cwd); // CLI commands or MCP tool names, as `init` recorded (hooks/surface.mjs)
 
   // --- evidence: what files THIS call touched, and which are genuinely NEW ---
   const held = new Set(st.held_files || []);
@@ -297,7 +299,7 @@ export default function handle(input) {
       st.read_fired = true;
       msgs.push([
         2,
-        `You've run \`coldstart find\` ${st.finds_since_read}× without opening a file. ` +
+        `You've run ${say.find()} ${st.finds_since_read}× without opening a file. ` +
           "The page already ranks candidates and shows symbol + body lines WITH line numbers — " +
           "stop searching and READ the 1–2 most promising now. Refine the query only if a file's " +
           "actual contents send you elsewhere.",
@@ -370,14 +372,14 @@ export default function handle(input) {
       const pat = grepPattern(cmd);
       msgs.push([
         3,
-        `${st.nonfind_streak} non-find search/shell calls since your last \`coldstart find\`/Read — ` +
+        `${st.nonfind_streak} non-find search/shell calls since your last ${say.find()}/Read — ` +
           "this is the spiral. " +
           (ask
             ? "If you know WHAT you want to learn but not where it lives, ask it as a question: " +
-              `\`coldstart kb search "<what you want to know${pat ? ` about ${pat}` : ""}, in one sentence>"\` — it ` +
+              `${say.kbSearch(`<what you want to know${pat ? ` about ${pat}` : ""}, in one sentence>`)} — it ` +
               "returns past agents' notes AND the code files ranked for your question. If you know the exact name, " +
-              "`coldstart find <name>` instead, or Read a candidate you already have."
-            : "`coldstart find` already body-scans the top files and ranks on filenames and symbols, not just body " +
+              `${say.find("<name>")} instead, or Read a candidate you already have.`
+            : `${say.find()} already body-scans the top files and ranks on filenames and symbols, not just body ` +
               "text. Add the missing term and re-run it, or Read a candidate you already have.") +
           " Reserve grep for a literal body string you KNOW exists.",
         ask ? "spiral-ask" : "spiral",
@@ -393,11 +395,11 @@ export default function handle(input) {
       4,
       "That search returned nothing. An empty result only tells you the term doesn't appear here — it is " +
         "not evidence the thing is absent. If you're grepping a specific FILE for an identifier, run " +
-        "`coldstart gs <file> --symbol <token>` instead: it returns the body lines where the token appears " +
+        `${say.gs("<file>", "<token>")} instead: it returns the body lines where the token appears ` +
         "(it greps in-tool), so you don't have to guess at spelling." +
         (!embedderDisabled()
           ? " If you're hunting for WHERE something lives, ask it as a question instead: " +
-            '`coldstart kb search "<what you want to know, in one sentence>"` (notes + ranked code files).'
+            `${say.kbSearch("<what you want to know, in one sentence>")} (notes + ranked code files).`
           : ""),
       embedderDisabled() ? "empty" : "empty-ask",
       grepPattern(cmd),

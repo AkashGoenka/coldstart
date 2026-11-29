@@ -17,6 +17,7 @@
  * plumbing (the `.coldstart/` gitignore line + the merge=union gitattribute).
  */
 
+import { SURFACE_FILE } from '../hooks/surface.mjs';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
@@ -261,6 +262,7 @@ export async function runUnwire(): Promise<void> {
   out('coldstart unwire');
   out(DIVIDER);
   out(`  Removing coldstart-owned wiring from ${cwd}`);
+  out(`  surface.json    — ${label(removeFile(path.join(cwd, SURFACE_FILE)))} (which surface the hooks name)`);
   out('');
 
   // Claude Code

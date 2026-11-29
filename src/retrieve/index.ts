@@ -87,7 +87,7 @@ export interface RetrieveResult {
   notes: RetrievedNote[];
   files: RetrievedFile[];
   state: {
-    notes: { active: number; withVec: number; ranker: 'embedding' | 'bm25' | 'none'; reason?: string };
+    notes: { active: number; withVec: number; /** of withVec: edited notes on their previous vector */ staleVec?: number; ranker: 'embedding' | 'bm25' | 'none'; reason?: string };
     files: { ranker: 'reranked' | 'lexical' | 'none'; reason?: string; pool?: number; withVec?: number; weight?: number };
   };
   ms: { notes: number; files: number; total: number };
@@ -158,8 +158,10 @@ async function retrieveNotes(root: string, req: RetrieveRequest, query: string, 
   if (!embedderOff()) ({ ready, missing } = notesWithVectors(root, cacheDir));
   ready = ready.filter((n) => byId.has(n.id));
   missing = missing.filter((n) => byId.has(n.id));
-  const base = { active: byId.size, withVec: ready.length };
-  if (missing.length) void notifyEmbedder('notes-changed', root, cacheDir, {}, { optIn: false }).catch(() => undefined);
+  // edited notes ride on their previous vector (counted, not hidden) until the daemon re-embeds them
+  const stale = ready.filter((n) => n.fallback).length;
+  const base = { active: byId.size, withVec: ready.length, ...(stale ? { staleVec: stale } : {}) };
+  if (missing.length || stale) void notifyEmbedder('notes-changed', root, cacheDir, {}, { optIn: false }).catch(() => undefined);
   if (embedderOff()) return { notes: page(await bm25()), state: { ...base, ranker: 'bm25', reason: 'embedder-off' } };
   if (ready.length < 2) return { notes: page(await bm25()), state: { ...base, ranker: 'bm25', reason: 'no-vectors' } };
 

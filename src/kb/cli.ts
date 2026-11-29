@@ -124,8 +124,11 @@ export async function runKb(argv: string[], buildIndex?: BuildFn): Promise<numbe
     case 'lookup': return cmdLookup(positional, flags);
     case 'write': {
       const rc = await cmdWrite(positional, flags);
-      // notes changed → the embedder daemon re-diffs this repo's note vectors (no-op when the embedder is off)
-      if (positional[0]) await notifyEmbedder('notes-changed', root, repoCacheDir(root)).catch(() => {});
+      // notes changed → the embedder daemon re-diffs this repo's note vectors. optIn: false — note vectors need no
+      // opt-in (the recall hook ranks by them on every prompt); with the default the ping was dropped on every
+      // machine without `init --embedder`, so a written note waited for the next prompt to be noticed (2026-11-29:
+      // 5 notes written 12:12 UTC, first reconcile 16:37). Only an explicit off (COLDSTART_EMBEDDER=0) skips it.
+      if (positional[0]) await pingNotesChanged(root);
       return rc;
     }
     case 'status': return cmdStatus(flags);
@@ -162,6 +165,7 @@ export async function runKb(argv: string[], buildIndex?: BuildFn): Promise<numbe
     case 'render': {
       if (!requireNotebook(root)) return 2;
       const ids = renderIds(root, flags.id ? [flags.id] : undefined);
+      if (ids.length) await pingNotesChanged(root); // a re-render can change the note text the vector is keyed on
       out(`kb render: ${ids.length} note${ids.length === 1 ? '' : 's'} rendered`);
       return 0;
     }
@@ -189,6 +193,11 @@ export async function runKb(argv: string[], buildIndex?: BuildFn): Promise<numbe
       err(USAGE);
       return 1;
   }
+}
+
+/** Note text changed → tell the embedder daemon (spawning it if absent). Never throws, never needs the opt-in. */
+export async function pingNotesChanged(root: string): Promise<void> {
+  await notifyEmbedder('notes-changed', root, repoCacheDir(root), {}, { optIn: false }).catch(() => {});
 }
 
 function requireNotebook(root: string): boolean {

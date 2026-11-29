@@ -22,6 +22,7 @@
  * prompts' key terms. Per-note facts (opened / written / anchor files touched) come from the Claude transcript only;
  * on Codex and Cursor they are null and every unseen note is hint-eligible.
  */
+import { phrasesFor, readSurface, type Surface } from '../../hooks/surface.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import type { CodebaseIndex } from '../types.js';
 import { retrieve, prevExchange, type RetrieveResult } from './index.js';
@@ -146,15 +147,16 @@ export function decide(c: PromptContext, candidates: RecallCandidate[]): RecallD
   return { action: 'hint', ids: fresh.map((x) => x.id), rule: 'follow-up:hint' };
 }
 
-export function renderHint(titles: string[]): string {
+/** `surface`: how this repo's agent reaches coldstart (`init` records it, hooks/surface.mjs) — CLI command or MCP tool. */
+export function renderHint(titles: string[], surface: Surface = 'cli'): string {
   return `The repo's notebook has notes that may bear on this: ${titles.map((t) => `"${t.slice(0, 90)}"`).join('; ')}. ` +
-    `If you need them, ask: \`coldstart kb search "<what you want to know, in one sentence>"\` — it returns the notes ` +
+    `If you need them, ask: ${phrasesFor(surface).kbSearch('<what you want to know, in one sentence>')} — it returns the notes ` +
     `AND the code files ranked for your question.`;
 }
 
 const tick = (s: string) => `\`${s}\``;
 
-function filesBlock(r: RetrieveResult, index: CodebaseIndex): string {
+function filesBlock(r: RetrieveResult, index: CodebaseIndex, surface: Surface): string {
   if (!r.files.length) return '';
   const terms = new Set(r.query.fileTerms.map((t) => t.toLowerCase()));
   const lines = r.files.map((f) => {
@@ -166,7 +168,7 @@ function filesBlock(r: RetrieveResult, index: CodebaseIndex): string {
   let block =
     `Files that may be relevant to this request (coldstart ranked them for the prompt, by meaning — ` +
     `a starting point, not an answer; ignore them if the request isn't about code):\n` + lines.join('\n') +
-    `\n\`coldstart gs <file>\` shows a file's shape and who uses it.`;
+    `\n${phrasesFor(surface).gs('<file>')} shows a file's shape and who uses it.`;
   if (block.length > MAX_FILES_BLOCK) block = block.slice(0, MAX_FILES_BLOCK) + '…';
   return block;
 }
@@ -221,10 +223,10 @@ export async function recall(root: string, index: CodebaseIndex | null, req: Rec
   } else if (d.action === 'hint') {
     const byId = new Map(candidates.map((x) => [x.id, x]));
     hintedIds = d.ids;
-    hint = renderHint(d.ids.map((id) => byId.get(id)!.title));
+    hint = renderHint(d.ids.map((id) => byId.get(id)!.title), readSurface(root));
   }
   // files ride only on 'show' (orient / new topic); a follow-up's files are the agent's to ask for
-  const fb = d.action === 'show' && index && r ? filesBlock(r, index) : '';
+  const fb = d.action === 'show' && index && r ? filesBlock(r, index, readSurface(root)) : '';
   const files = fb && r ? r.files.map((f) => f.path) : [];
 
   const memory: RecallMemory = {
@@ -238,7 +240,7 @@ export async function recall(root: string, index: CodebaseIndex | null, req: Rec
     action: d.action, rule: d.rule, prompts: pc.prompts, terse: pc.terse, overlap: pc.overlap, seen: seen.length,
     // Claude-only session context, for checking the host-neutral counter against the transcript
     ...(tx ? { firstPrompt: tx.turns.length === 0, justCompacted: !!lastC && lastC > (tx.turns.at(-1)?.ts ?? '') } : {}),
-    notesRanker: r?.state.notes.ranker ?? 'skipped', notesReason: r?.state.notes.reason, withVec: r?.state.notes.withVec, active: r?.state.notes.active,
+    notesRanker: r?.state.notes.ranker ?? 'skipped', notesReason: r?.state.notes.reason, withVec: r?.state.notes.withVec, staleVec: r?.state.notes.staleVec, active: r?.state.notes.active,
     candidates: candidates.map(({ title: _t, ...c }) => ({ ...c, picked: d.ids.includes(c.id) })),
     shown: noteIds, hinted: hintedIds,
     filesRanker: r?.state.files.ranker ?? 'skipped',

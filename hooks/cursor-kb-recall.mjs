@@ -136,13 +136,13 @@ process.on("unhandledRejection", (e) => { log(`unhandled ${e?.stack || e}`); pro
 
     const seen = readSeen(sid, root, log);
 
-    // One recall call (hooks/recall-run.mjs → src/retrieve/recall.ts), the same core as Claude's hook. No transcript:
-    // Cursor's format is not parsed, so no session facts or previous exchange yet.
-    const r = prompt ? await runRecall({ cli: CLI, root, host: "cursor", session: sid, prompt, seen: seen.ids, memory: seen.recall, log }) : null;
+    // One recall call (hooks/recall-run.mjs → src/retrieve/recall.ts), the same core as Claude's hook. The transcript
+    // (the agent transcript, parsed by hooks/session-facts.mjs) gives per-note facts and the previous exchange.
+    const r = prompt ? await runRecall({ cli: CLI, root, host: "cursor", session: sid, prompt, transcriptPath: input.transcript_path || undefined, seen: seen.ids, memory: seen.recall, log }) : null;
     // Record what this page hands over before the size guards can trim it.
     // The matrix's memory (prompt count, recent key terms, hinted ids) advances on every prompt, shown or not.
     if (r) writeSeen(sid, [...seen.ids, ...r.noteIds], seen.since, r.memory);
-    let block = r ? recallBlock(r) : "";
+    let block = r ? recallBlock({ ...r, root }) : "";
     if (!block && !pending) {
       log(`no hits (promptChars=${prompt.length})`);
       process.exit(0);

@@ -152,6 +152,13 @@ export const TOOL_DEFINITIONS = [
           type: 'string',
           description: 'Optional agent id (given in a capture prompt, alongside session). Selects THIS agent stream\'s durable worklist for the coverage line so a subagent does not clear the main agent\'s list. Defaults to "main".',
         },
+        decision: {
+          type: 'string',
+          enum: ['none', 'new', 'update'],
+          description: 'Capture prompt\'s FLOW DECISION: what you decided about flow notes this capture (created a new one, updated an existing one, or none). Recorded for measurement only. May be sent without `specs` when you wrote no notes at all.',
+        },
+        decision_id: { type: 'string', description: 'With `decision`: the flow note id you created or updated.' },
+        why: { type: 'string', description: 'With `decision`: one clause on why.' },
       },
       required: [],
     },
@@ -280,6 +287,18 @@ export function registerToolHandlers(
         // batch of one for a single/manual write. Neither → the full guide.
         const rawSpecs = params['specs'] ?? params['spec'];
         const isBatch = Array.isArray(rawSpecs);
+        // FLOW DECISION (same metric line as CLI `kb write --decision` / `kb flow-decision`), alone or with the write
+        const decision = String(params['decision'] ?? '');
+        if (['none', 'new', 'update'].includes(decision)) {
+          const { logMetric, notebookExists } = await import('../kb/store.js');
+          if (notebookExists(index.rootDir)) logMetric(index.rootDir, 'capture', {
+            event: 'flow-decision', decision,
+            id: params['decision_id'] ? String(params['decision_id']) : undefined,
+            why: params['why'] ? String(params['why']) : undefined,
+            session: params['session'] ? String(params['session']) : undefined,
+          });
+          if (rawSpecs === undefined || rawSpecs === null) { result = { status: 'recorded', decision }; break; }
+        }
         if (rawSpecs === undefined || rawSpecs === null
           || (!isBatch && (typeof rawSpecs !== 'object'))) {
           result = { __rawText: writeGuideMcp() };
@@ -294,6 +313,11 @@ export function registerToolHandlers(
           session: params['session'] ? String(params['session']) : undefined,
           agent: params['agent'] ? String(params['agent']) : undefined,
         });
+        // same ping as CLI `kb write` (it used to wait for the next keeper save or prompt)
+        if (batch.outcomes.some((o) => o.status === 'written')) {
+          const { notifyEmbedder, repoCacheDir } = await import('../../hooks/embed-client.mjs');
+          void notifyEmbedder('notes-changed', index.rootDir, repoCacheDir(index.rootDir), {}, { optIn: false }).catch(() => {});
+        }
         if (!isBatch) {
           // Single-spec result stays shape-compatible with the pre-batch tool.
           const o = batch.outcomes[0];

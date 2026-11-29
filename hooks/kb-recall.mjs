@@ -6,7 +6,7 @@
  * src/retrieve/recall.ts): the retrieval engine ranks notes (EmbeddingGemma on prompt + previous exchange, BM25
  * fallback) and files (embedder installed only), session facts from the transcript feed the decision matrix, and
  * the notes it shows arrive as a POINTER page (title + gist + freshness + openable path, never a full body). Same
- * core on Codex and Cursor; only Claude passes its transcript (facts + previous exchange).
+ * core on Codex and Cursor; every host passes its transcript (facts + previous exchange).
  *
  * Injected notes are framed as DATA, NOT INSTRUCTIONS — committed notes arriving via PRs are a prompt-injection
  * surface; the framing line is the cheap mitigation.
@@ -104,7 +104,7 @@ process.on("unhandledRejection", (e) => { log(`unhandled ${e?.stack || e}`); pro
     // Record what this page hands over BEFORE the size guards can trim it — a note the agent was shown is seen.
     // The matrix's memory (prompt count, recent key terms, hinted ids) advances on every prompt, shown or not.
     if (r) writeSeen(sid, [...seen.ids, ...r.noteIds], seen.since, r.memory);
-    let block = r ? recallBlock(r) : "";
+    let block = r ? recallBlock({ ...r, root }) : "";
     if (!block && !pending) {
       log(`no hits (promptChars=${prompt.length})`);
       process.exit(0);

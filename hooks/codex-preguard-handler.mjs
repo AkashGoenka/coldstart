@@ -26,16 +26,17 @@
  */
 
 import { readFileSync } from "node:fs";
+import { phrases, readSurface } from "./surface.mjs";
 import { canonicalFindKey } from "./canonical-find-key.mjs";
 import { normalizeColdstartCall } from "./coldstart-call.mjs";
 import { findNudgeStatePath } from "./nudge-state-path.mjs";
 
-const REASON =
-  "You have ALREADY run this exact `coldstart find` earlier in this session — same " +
+const reason = (root) =>
+  `You have ALREADY run this exact ${phrases(root).find()} earlier in this session — same ` +
   "terms (order/case/repeats don't change the result), same scope. `find` is deterministic " +
   "on a static index, so re-running it returns the IDENTICAL ranked page you already have in " +
   "context. Re-read that earlier find result and answer, or search a GENUINELY different " +
-  "term-set (add/drop a salient identifier, or add `--path` to scope it). Do not re-run the " +
+  `term-set (add/drop a salient identifier, or add ${readSurface(root) === "mcp" ? "a `path` glob" : "`--path`"} to scope it). Do not re-run the ` +
   "same query.";
 
 /**
@@ -70,7 +71,7 @@ export default function handle(input) {
     hookSpecificOutput: {
       hookEventName: "PreToolUse",
       permissionDecision: "deny",
-      permissionDecisionReason: REASON,
+      permissionDecisionReason: reason(input?.cwd),
     },
   };
 }

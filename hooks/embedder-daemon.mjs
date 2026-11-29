@@ -128,7 +128,8 @@ function reconcile(repo) {
   const current = new Set(items.map((it) => it.key)), stored = repo.writer.storedKeys(), today = day();
   repo.writer.markSeen([...current].filter((k) => stored.has(k)), today);
   if (files) {
-    const sweep = repo.writer.maybeSweep({ today, currentKeys: current });
+    const currentIds = new Set(items.map((it) => `${it.kind}\0${it.id}`));
+    const sweep = repo.writer.maybeSweep({ today, currentKeys: current, currentIds });
     if (sweep.compacted) log(`compacted ${repo.root}: ${sweep.rows} rows kept, ${sweep.dead} dead dropped`);
   }
   const pendingKeys = new Set(repo.pending.map((r) => r.key));

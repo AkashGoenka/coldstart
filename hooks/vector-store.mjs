@@ -40,6 +40,18 @@ const validManifest = (m, recipe, dim) => m && m.storeVersion === STORE_VERSION 
   Array.isArray(m.segments) && m.segments.every((s) => /^seg-\d{6}$/.test(s.name) && Number.isInteger(s.rows));
 const emptyManifest = (recipe, dim) => ({ storeVersion: STORE_VERSION, recipe, dim, nextSeg: 0, segments: [], lastSweepDay: 0 });
 
+/** refs → "kind\0id" → its newest stored key: highest lastSeenDay, ties → the later-appended ref (JSON keeps
+ *  insertion order for these non-numeric keys, and append only ever adds at the end). */
+function latestKeyById(refs) {
+  const best = new Map();
+  for (const [k, r] of Object.entries(refs)) {
+    if (!r || !r.id || (r.kind !== "note" && r.kind !== "file")) continue;
+    const id = `${r.kind}\0${r.id}`, cur = best.get(id);
+    if (!cur || r.lastSeenDay >= cur.day) best.set(id, { key: k, day: r.lastSeenDay });
+  }
+  return new Map([...best].map(([id, b]) => [id, b.key]));
+}
+
 // ---------------------------------------------------------------- reader (any process; never writes)
 
 /** Read-only handle. Picks up the writer's new manifests automatically (cheap stat per call). */
@@ -107,6 +119,26 @@ export function openReader(dir, { recipe, dim = 768 }) {
       return out;
     },
     has(hexKey) { return this.get([hexKey]).has(hexKey); },
+    /**
+     * items: [{key, kind, id}] → Map key → {vec, fallback}. A key the daemon hasn't embedded yet (the note or file was
+     * just edited) gets the NEWEST stored vector of the same kind+id instead (fallback: true): an edited note or a
+     * file whose symbols changed means nearly the same thing as before, so its old vector beats keyword ranking for
+     * the minute until the daemon catches up. Brand-new ids (and renamed files) have nothing to fall back to.
+     * refs.json is read only when something is missing.
+     */
+    getWithFallback(items) {
+      const exact = this.get(items.map((it) => it.key)), out = new Map();
+      const misses = [];
+      for (const it of items) { const v = exact.get(it.key); if (v) out.set(it.key, { vec: v, fallback: false }); else misses.push(it); }
+      if (!misses.length) return out;
+      const latest = latestKeyById(readJson(join(dir, "refs.json")) ?? {});
+      const alt = new Map(); // missing key → older key of the same id
+      for (const it of misses) { const k = latest.get(`${it.kind}\0${it.id}`); if (k && k !== it.key) alt.set(it.key, k); }
+      if (!alt.size) return out;
+      const old = this.get([...new Set(alt.values())]);
+      for (const [k, o] of alt) { const v = old.get(o); if (v) out.set(k, { vec: v, fallback: true }); }
+      return out;
+    },
     manifest() { refresh(); return man; },
   };
 }
@@ -199,10 +231,17 @@ export function openWriter(dir, { recipe, dim = 768 }) {
       return changed;
     },
     /** Piggyback sweep (no cron): at most once per day. Dead = not in currentKeys AND unseen for graceDays. */
-    maybeSweep({ today, currentKeys, graceDays = 30, deadFrac = 0.3, maxSegments = 64 }) {
+    //  currentIds ("kind\0id" of every current item): an id whose CURRENT key is not stored yet keeps its newest old
+    //  vector — it is that id's fallback (getWithFallback) until the daemon embeds the new text. Without currentIds
+    //  nothing is protected (a deleted note/file never is: its id is not current).
+    maybeSweep({ today, currentKeys, currentIds, graceDays = 30, deadFrac = 0.3, maxSegments = 64 }) {
       if (today - man.lastSweepDay < 1) return { ran: false };
       man.lastSweepDay = today;
       const dead = new Set(Object.keys(refs).filter((k) => !currentKeys.has(k) && today - refs[k].lastSeenDay > graceDays));
+      if (currentIds?.size && dead.size) {
+        const covered = new Set([...currentKeys].filter((k) => refs[k]).map((k) => `${refs[k].kind}\0${refs[k].id}`));
+        for (const [id, k] of latestKeyById(refs)) if (dead.has(k) && currentIds.has(id) && !covered.has(id)) dead.delete(k);
+      }
       const rows = totalRows();
       if (!(rows && dead.size / rows > deadFrac) && man.segments.length <= maxSegments) {
         writeAtomic(mp, JSON.stringify(man)); cleanOrphans(); // dead rows are kept (and counted) until a compaction

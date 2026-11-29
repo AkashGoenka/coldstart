@@ -132,13 +132,13 @@ process.on("unhandledRejection", (e) => { log(`unhandled ${e?.stack || e}`); pro
     if (!prompt) deliverManualOnlyAndExit("empty query");
 
     const seen = readSeen(sid, root, log);
-    // One recall call (hooks/recall-run.mjs → src/retrieve/recall.ts), the same core as Claude's hook. No transcript:
-    // Codex's rollout format is not parsed, so no session facts or previous exchange yet.
-    const r = await runRecall({ cli: CLI, root, host: "codex", session: sid, prompt, seen: seen.ids, memory: seen.recall, log });
+    // One recall call (hooks/recall-run.mjs → src/retrieve/recall.ts), the same core as Claude's hook. The transcript
+    // (the rollout, parsed by hooks/session-facts.mjs) gives per-note facts and the previous exchange.
+    const r = await runRecall({ cli: CLI, root, host: "codex", session: sid, prompt, transcriptPath: input.transcript_path || undefined, seen: seen.ids, memory: seen.recall, log });
     // Record what this page hands over before the size guards can trim it.
     // The matrix's memory (prompt count, recent key terms, hinted ids) advances on every prompt, shown or not.
     if (r) writeSeen(sid, [...seen.ids, ...r.noteIds], seen.since, r.memory);
-    let block = r ? recallBlock(r) : "";
+    let block = r ? recallBlock({ ...r, root }) : "";
     if (!block) deliverManualOnlyAndExit("no recall hits");
 
     // An explicit /capture-notes rides FIRST — it's what the user asked for

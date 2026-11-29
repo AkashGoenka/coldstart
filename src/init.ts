@@ -28,6 +28,7 @@
  * and the output envelope differ per host (Cursor capture parses its own JSONL).
  */
 
+import { SURFACE_FILE } from '../hooks/surface.mjs';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -961,6 +962,16 @@ export function wireCodexMcp(
 // ---------------------------------------------------------------------------
 
 type Experience = 'cli' | 'mcp';
+
+/** Record the experience for the HOOKS: they write text at runtime (nudges, preguard, recall hint) and must name
+ *  CLI commands or MCP tools to match the docs just written (hooks/surface.mjs reads it; no file = cli). */
+export function writeSurface(cwd: string, exp: Experience): 'created' | 'updated' {
+  const p = path.join(cwd, SURFACE_FILE);
+  const existed = fs.existsSync(p);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, JSON.stringify({ experience: exp }) + '\n');
+  return existed ? 'updated' : 'created';
+}
 type Client = 'claude' | 'cursor' | 'codex' | 'other';
 
 const FLAVOR = (exp: Experience): string => (exp === 'cli' ? 'CLI flavor' : 'MCP flavor');
@@ -1208,6 +1219,7 @@ export async function runInit(): Promise<void> {
     default:
       setupOther(cwd, experience);
   }
+  out(`  surface.json  — ${writeSurface(cwd, experience)} (hooks name ${experience === 'mcp' ? 'MCP tools' : 'CLI commands'})`);
 
   // The notebook is always set up (files + git wiring). Claude and Codex hooks
   // are wired by their client setup above; Cursor/other use the explicit CLI.
