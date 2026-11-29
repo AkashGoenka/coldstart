@@ -21,7 +21,7 @@ import { DIM, PROTOCOL, RECIPE, ROLES, TOKEN_CAPS, WINDOWED_ROLES, embedKey, thr
 import { embedderDisabled, encodeVec, request } from "./embed-client.mjs";
 import { openWriter } from "./vector-store.mjs";
 import { loadTokenizer, poolSums } from "./embed-runtime.mjs"; // the session loads in the model processes
-import { cleanBody } from "./recall-gate.mjs";
+import { cleanBody } from "./session-facts.mjs";
 
 const HOME = embedderHome();
 const IDLE_MS = +(process.env.COLDSTART_EMBEDDER_IDLE_MS || 90 * 60_000);

@@ -55,7 +55,7 @@ export interface KbSearchOptions {
    */
   excludeIds?: ReadonlySet<string>;
   /**
-   * Recall-gate mode (hooks/recall-gate.mjs): the gate already chose WHICH
+   * Recall-gate mode (hooks/session-facts.mjs): the gate already chose WHICH
    * notes and WHETHER to show them, so skip BM25 scoring and the margin gate
    * and return exactly these ids, in this order. strongOnly's eligibility
    * (active, subject exists on this branch) and excludeIds still apply.

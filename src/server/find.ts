@@ -781,7 +781,7 @@ export async function buildRichPage(index: CodebaseIndex, root: string, rawQuery
       const defsDisc = defines.filter((t) => discSet.has(t.toLowerCase()));
       return { path: rel, score: +score(rel).toFixed(4), coverage: coverage.get(rel)!.size,
                defines, inPath, definesDiscriminating: defsDisc,
-               // the page drops vendored/minified bundles outright; JSON consumers (file-inject) need the same verdict
+               // the page drops vendored/minified bundles outright; JSON consumers need the same verdict
                vendor: isVendorOrMinified(rel, file) };
     });
     return JSON.stringify({

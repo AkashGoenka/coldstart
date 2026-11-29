@@ -14,8 +14,9 @@ import { resolve } from 'node:path';
 import { getCacheDir } from '../cache/disk-cache.js';
 import { ensureKeeper } from '../keeper.js';
 import { getIndex, type BuildFn } from '../cli.js';
-import { parseTranscript, cleanPrompt } from '../../hooks/recall-gate.mjs';
+import { parseTranscript, cleanPrompt } from '../../hooks/session-facts.mjs';
 import { prevExchange, retrieve, type RetrieveMode, type RetrieveRequest } from './index.js';
+import { recall, wantsFiles, promptContext, orientMoment, type RecallRequest } from './recall.js';
 
 const err = (m: string) => process.stderr.write(m + '\n');
 
@@ -74,3 +75,28 @@ export async function runRetrieve(argv: string[], buildIndex: BuildFn): Promise<
   process.stdout.write(out.join('\n') + '\n');
   return 0;
 }
+
+/**
+ * `coldstart recall --stdin` — hidden, hook-facing: the UserPromptSubmit hooks of all three hosts send one
+ * RecallRequest (+ root) as JSON and get {notesPage, noteIds, filesBlock, files} back (src/retrieve/recall.ts).
+ * The code index is only loaded when files are wanted, and under a deadline: a slow load costs the files, never the
+ * notes.
+ */
+export async function runRecallCli(buildIndex: BuildFn): Promise<number> {
+  const chunks: Buffer[] = [];
+  for await (const c of process.stdin) chunks.push(c as Buffer);
+  let req: RecallRequest & { root?: string };
+  try { req = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { err('recall: bad JSON on stdin'); return 1; }
+  if (!req?.prompt) { process.stdout.write('{}\n'); return 0; }
+  const root = resolve(String(req.root ?? '.'));
+  let index = null;
+  // files ride only on a 'show' (orient / new topic): a follow-up never pays for the index load
+  if (wantsFiles(req.prompt) && orientMoment(promptContext(req.prompt, req.memory))) {
+    const load = (async () => { await ensureKeeper(root); return getIndex(root, undefined, buildIndex, 'find'); })().catch(() => null);
+    index = await Promise.race([load, new Promise<null>((res) => setTimeout(() => res(null), INDEX_DEADLINE_MS).unref?.())]);
+  }
+  const r = await recall(root, index, { ...req, host: req.host ?? 'claude' });
+  process.stdout.write(JSON.stringify(r) + '\n');
+  return 0;
+}
+const INDEX_DEADLINE_MS = 2500;

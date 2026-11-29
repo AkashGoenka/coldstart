@@ -28,7 +28,7 @@ import { rankFiles } from '../server/find.js';
 import { isVendorOrMinified } from '../indexer/vendor.js';
 import { embedderDisabled, embedderOff, embedTexts, ensureEmbedder, notifyEmbedder, repoCacheDir, waitForEmbedder } from '../../hooks/embed-client.mjs';
 import { TOKEN_CAPS } from '../../hooks/embed-recipe.mjs';
-import { notesWithVectors, rankNotes, type Turn } from '../../hooks/recall-gate.mjs';
+import { notesWithVectors, rankNotes, type Turn } from '../../hooks/session-facts.mjs';
 import { reducePrompt } from '../../hooks/prompt-terms.mjs';
 
 export type RetrieveMode = 'prompt' | 'find' | 'search';

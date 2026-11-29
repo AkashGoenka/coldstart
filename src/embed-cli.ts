@@ -31,7 +31,7 @@ export function formatStatus(st: any, live: boolean): string {
 
 export async function runEmbed(args: string[]): Promise<number> {
   const sub = args[0] ?? 'status';
-  if (embedderDisabled()) { process.stdout.write('embedder: off — opt-in for now: `coldstart init --embedder` or COLDSTART_EMBEDDER=1\n'); return 0; }
+  if (embedderDisabled()) { process.stdout.write('embedder: not installed — turn it on with `coldstart init --embedder`\n'); return 0; }
   if (sub === 'status') {
     const live = await request({ op: 'status' }, { connectMs: 300, budgetMs: 1000 });
     let st = live;

@@ -830,10 +830,18 @@ async function main(): Promise<void> {
     const { runFind } = await import('./cli.js');
     process.exit(await runFind(process.argv.slice(3), buildIndex));
   }
-  // Hidden, eval-facing: the unified retrieval engine (src/retrieve/). No user-facing surface calls it yet.
+  // Hidden, eval-facing: the unified retrieval engine (src/retrieve/), raw.
   if (process.argv[2] === 'retrieve') {
     const { runRetrieve } = await import('./retrieve/cli.js');
     const code = await runRetrieve(process.argv.slice(3), buildIndex);
+    const { settleWarm } = await import('./embedder/rerank.js');
+    await settleWarm();
+    process.exit(code);
+  }
+  // Hidden, hook-facing: prompt-time recall for the UserPromptSubmit hooks (src/retrieve/recall.ts).
+  if (process.argv[2] === 'recall') {
+    const { runRecallCli } = await import('./retrieve/cli.js');
+    const code = await runRecallCli(buildIndex);
     const { settleWarm } = await import('./embedder/rerank.js');
     await settleWarm();
     process.exit(code);

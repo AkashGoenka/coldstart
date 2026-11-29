@@ -63,7 +63,7 @@ interface KbFlags {
   /** --seen a,b,c — note ids already injected this session (hook dedup). */
   seen?: string[];
   /** --ids a,b,c — render exactly these notes, in order (the recall gate
-   *  picked them; hooks/recall-gate.mjs). Skips BM25 ranking + margin gate. */
+   *  picked them; hooks/session-facts.mjs). Skips BM25 ranking + margin gate. */
   ids?: string[];
 }
 

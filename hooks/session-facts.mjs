@@ -1,48 +1,25 @@
 /**
- * recall-gate.mjs — the learned "does the agent need a note NOW?" gate for the
- * Claude Code recall hook (kb-recall.mjs).
+ * session-facts.mjs — what the recall core (src/retrieve/recall.ts) knows about a session and the notebook's vectors.
  *
- * WHY: similarity alone cannot gate recall — a high score means "same topic as
- * the conversation", not "the agent needs this" (a note the agent already read
- * scores just as high). The only candidate that beat never-inject on three
- * held-out eval sets is the RAW top similarity plus six cheap SESSION FACTS,
- * combined by a logistic regression fitted offline (coldstart-rag
- * scripts/pilot-gate/confirm-v3-q4.ts; params in recall-gate-params.json).
- * Eval (q4, centred on the notes' mean): v2 CV 212/300 (never-inject 192),
- * v1 43/80 (44), v3 145/200 (135). Promising, NOT proven — every injection
- * decision is logged to .metrics/gate-log.jsonl so live use can judge it.
+ *   parseTranscript — a Claude Code transcript as two streams: events (compact / shown / opened / file) and turns
+ *                     (human prompts with their assistant text replies)
+ *   sessionFacts    — per-note facts since the last compaction: shown, opened, written, since, justComp, files
+ *   notesWithVectors / rankNotes — active notes with their stored vector; cosine CENTRED on the notes' mean
  *
- * Pipeline, mirroring the pilot exactly (parity matters — the weights were fit
- * on these exact texts and features):
- *   query  = prompt + 1 prior exchange, "H1" format (dev:/agent: lines, clipped)
- *   embed  = EmbeddingGemma 2, q4 text model, mean pool, model-card prefixes
- *   rank   = cosine on vectors CENTRED on the mean of the active note vectors
- *   top    = RAW cosine of the centred-rank #1 note
- *   facts  = about that #1 note, from the transcript, events since compaction
- *   p      = sigmoid(bias + Σ w·(x−mean)/sd);  inject top 3 when p ≥ cutoffP
+ * These were the learned recall gate's inputs (EmbeddingGemma raw top cosine + these facts, combined by a fitted
+ * logistic). The gate is gone (2026-11-29): recall.ts ranks with the retrieval engine and the facts feed its
+ * decision matrix instead. Vectors come from the embedder daemon's store (hooks/embedder-daemon.mjs), never embedded
+ * here.
  *
- * Vectors come from the embedder daemon (hooks/embedder-daemon.mjs): note vectors are read straight from the
- * repo's vector store (the daemon embeds every note in the background, notified by `kb write`), and the query is
- * one `embed` request (~25 ms warm). A note without a stored vector yet, a daemon that is off or not ready within
- * the cold-start wait, or any error → status "unavailable" and the hook falls back to today's BM25 recall.
- * The gate needs no embedder opt-in (it is on by default and used to load the model in-process per prompt);
- * COLDSTART_EMBEDDER=0 / `init --no-embedder` still turn it off.
- *
- * Claude-only: the facts are read off Claude Code's transcript format. Codex
- * and Cursor keep BM25 recall.
+ * Claude-only transcript format: Codex and Cursor get no per-note facts yet.
  */
 
 import { readFileSync, readdirSync, existsSync, openSync, readSync, closeSync } from "node:fs";
 import { join } from "node:path";
 import { DIM, RECIPE, embedKey, vectorsDir } from "./embed-recipe.mjs";
-import { embedTexts, embedderOff, ensureEmbedder, notifyEmbedder, repoCacheDir, waitForEmbedder } from "./embed-client.mjs";
+import { repoCacheDir } from "./embed-client.mjs";
 import { openReader } from "./vector-store.mjs";
 
-export const PARAMS = JSON.parse(readFileSync(new URL("./recall-gate-params.json", import.meta.url), "utf8"));
-/** Daemon not running (first prompt after its idle exit): spawn it and wait this long for the model (design §4). */
-const COLD_WAIT_MS = 2500;
-/** A warm query is ~25 ms, but it queues behind one in-flight background embed (a long note: up to ~2 s). */
-const QUERY_BUDGET_MS = 3000;
 
 // ---------------------------------------------------------------- notes
 
@@ -83,25 +60,6 @@ export function notesWithVectors(root, cacheDir = repoCacheDir(root)) {
   const ready = [], missing = [];
   notes.forEach((n, i) => { const vec = got.get(keys[i]); if (vec) ready.push({ ...n, vec }); else missing.push(n); });
   return { ready, missing };
-}
-
-/** The query vector from the daemon; a daemon that is down gets spawned and up to COLD_WAIT_MS to load. */
-async function embedQuery(query, log) {
-  // everything (incl. a retry) must finish inside kb-recall's 5 s race, or the BM25 fallback never gets its turn
-  const deadline = Date.now() + 4500;
-  const ask = (ms) => embedTexts([query], "note_query", { connectMs: 200, budgetMs: ms });
-  const t0 = Date.now();
-  let v = await ask(QUERY_BUDGET_MS);
-  if (v) return { vec: v[0] };
-  if (Date.now() - t0 > 1000) return { why: "embedder-busy" }; // it was up but slow: a retry would only lose the race
-  const st = await ensureEmbedder({ optIn: false });
-  log?.(`gate: embedder ${st}`);
-  if (st === "disabled" || st === "cooldown" || st === "error") return { why: `embedder-${st}` };
-  if (!(await waitForEmbedder(Math.min(COLD_WAIT_MS, deadline - Date.now() - 500)))) return { why: "embedder-cold" };
-  const left = deadline - Date.now() - 200;
-  if (left < 300) return { why: "embedder-cold" };
-  v = await ask(left);
-  return v ? { vec: v[0] } : { why: "embedder-no-answer" };
 }
 
 // ---------------------------------------------------------------- transcript
@@ -175,20 +133,6 @@ export function parseTranscript(text, root, beforeTs) {
   return { events, turns };
 }
 
-const sq = (x) => x.replace(/\s+/g, " ").trim();
-const ht = (x, h, t) => { x = sq(x); return x.length <= h + t ? x : x.slice(0, h) + " […] " + x.slice(-t); };
-
-/** The pilot's H1 query: the latest prior exchange whose prompt differs from
- *  this one (a re-sent prompt is not context), then this prompt. */
-export function buildQuery(prompt, turns) {
-  const p = prompt.trim();
-  const prev = [...turns].reverse().find((t) => t.prompt.trim() !== p);
-  return [
-    ...(prev ? [`dev: ${ht(prev.prompt, 200, 80)}`, `agent: ${ht(prev.reply, 80, 170)}`] : []),
-    `dev: ${ht(prompt, 600, 200)}`,
-  ].join("\n");
-}
-
 /** First-line timestamp of each note's raw log = when the note was created. */
 function createdAt(root, file) {
   try {
@@ -238,59 +182,4 @@ function centerer(vecs) {
 export function rankNotes(qv, notes) {
   const ctr = centerer(notes.map((n) => n.vec)), qc = ctr(qv);
   return notes.map((n) => ({ n, c: dot(qc, ctr(n.vec)), r: dot(qv, n.vec) })).sort((a, b) => b.c - a.c);
-}
-
-export function gateProbability(f, params = PARAMS) {
-  let z = params.bias;
-  params.features.forEach((k, j) => { z += params.weights[j] * ((f[k] - params.mean[j]) / params.sd[j]); });
-  return 1 / (1 + Math.exp(-z));
-}
-
-/**
- * The whole gate for one prompt. Never throws.
- *   { status: "ok", p, inject, ids, top, features, ms }
- *   { status: "unavailable", reason }   → caller falls back to BM25
- */
-export async function runGate({ root, prompt, transcriptPath, nowTs = new Date().toISOString(), log }) {
-  const t0 = Date.now();
-  try {
-    const clean = cleanPrompt(prompt);
-    if (notHuman(clean)) return { status: "unavailable", reason: "not-human-prompt" };
-    if (embedderOff()) return { status: "unavailable", reason: "embedder-off" };
-    const cacheDir = repoCacheDir(root);
-    const { ready, missing } = notesWithVectors(root, cacheDir);
-    if (missing.length) {
-      // the daemon embeds them in the background; this prompt falls back, later ones get the gate
-      await notifyEmbedder("notes-changed", root, cacheDir, {}, { optIn: false });
-      return { status: "unavailable", reason: `vectors-stale(${missing.length})` };
-    }
-    if (!ready.length) return { status: "unavailable", reason: "no-notes" };
-    // On a session's FIRST prompt Claude Code has not created the transcript
-    // file yet (11/11 first prompts in the gate-test run). That is the pilot's
-    // first-prompt state exactly: no turns, no events. Not a reason to fall back.
-    const tx = transcriptPath && existsSync(transcriptPath)
-      ? parseTranscript(readFileSync(transcriptPath, "utf8"), root)
-      : { events: [], turns: [] };
-    // The host may already have written THIS prompt to the transcript when the
-    // hook runs. The pilot used only turns strictly before the prompt, so drop
-    // it — else "since" counts one extra and "justComp" can never fire.
-    const last = tx.turns.at(-1);
-    if (last && !last.reply && last.prompt.trim() === clean.trim()) tx.turns.pop();
-    const query = buildQuery(clean, tx.turns);
-    const q = await embedQuery(query, log);
-    if (!q.vec) return { status: "unavailable", reason: q.why };
-    const qv = q.vec;
-    const ranked = rankNotes(qv, ready);
-    const top = ranked[0];
-    const features = { top: top.r, ...sessionFacts(tx, top.n, root, nowTs) };
-    const p = gateProbability(features);
-    return {
-      status: "ok", p, inject: p >= PARAMS.cutoffP,
-      ids: ranked.slice(0, 3).map((x) => x.n.id),
-      top: ranked.slice(0, 3).map((x) => ({ id: x.n.id, c: +x.c.toFixed(4), r: +x.r.toFixed(4) })),
-      features, ms: Date.now() - t0,
-    };
-  } catch (e) {
-    return { status: "unavailable", reason: `error: ${String(e?.message || e).split("\n")[0]}` };
-  }
 }
