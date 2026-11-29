@@ -27,10 +27,16 @@ export interface StatusView {
   bold?: boolean;
 }
 
-/** The repo root the daemon tracks that contains `cwd` (deepest wins), or ''. */
+/** The repo root the daemon tracks that contains `cwd` (deepest wins), or ''. Both sides are resolved before
+ *  comparing: resolving only `cwd` turned '/w/app' into 'D:\w\app' on Windows, so no root ever matched. The
+ *  ORIGINAL root string is returned, because the caller compares it against the daemon's own keys. */
 export function currentRepo(roots: string[], cwd: string): string {
   const c = resolve(cwd);
-  return roots.filter((r) => c === r || c.startsWith(r.endsWith(sep) ? r : r + sep)).sort((a, b) => b.length - a.length)[0] ?? '';
+  const inside = (r: string): boolean => {
+    const rr = resolve(r);
+    return c === rr || c.startsWith(rr.endsWith(sep) ? rr : rr + sep);
+  };
+  return roots.filter(inside).sort((a, b) => b.length - a.length)[0] ?? '';
 }
 
 /**
