@@ -7,11 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-11-30
+
 ### Fixed
 - The Stop hook no longer blocks with a "Notebook capture point" just because you switched branches or pulled
   (often in another terminal). Only a commit since the last stop counts as a task boundary now.
 - The embedder daemon drops the registration of a repo whose folder was deleted, instead of reconciling it on every
   start and embedding it from its leftover index cache.
+- An interrupted model download could resume one chunk over size; it now waits for the partial file to close first.
+- On Windows, reading vectors while the daemon compacts the store could throw (a "delete pending" segment fails with
+  EPERM/EACCES/EBUSY); it is now treated like a missing segment and the manifest is re-read.
 
 ## [3.0.0] - 2026-11-30
 
