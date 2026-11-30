@@ -210,19 +210,21 @@ export async function retrieve(root: string, index: CodebaseIndex | null, req: R
   const t0 = Date.now();
   const cacheDir = req.cacheDir ?? repoCacheDir(root);
   const nq = notesQuery(req);
-  // Notes first: on a cold daemon its embed call spawns and waits for the model, so the files re-rank (which only
-  // asks once, briefly) finds it warm.
-  const n = await retrieveNotes(root, req, nq, cacheDir);
-  const tn = Date.now();
-  const f = index
-    ? await retrieveFiles(index, root, req, cacheDir)
-    : { terms: [], files: [], state: { ranker: 'none' as const, reason: 'no-index' } };
-  const tf = Date.now();
+  // Notes and files run CONCURRENTLY: the notes' daemon round trip (~100 ms on a warm daemon) waits on a socket while
+  // the files' scan works, instead of before it. On a cold daemon the notes call still spawns it first, and the files'
+  // re-rank asks again if its early request found no daemon. COLDSTART_RETRIEVE_SERIAL=1 = notes, then files (A/B).
+  const timed = async <T>(p: () => Promise<T>): Promise<[T, number]> => { const s = Date.now(); const v = await p(); return [v, Date.now() - s]; };
+  const notesP = timed(() => retrieveNotes(root, req, nq, cacheDir));
+  if (process.env['COLDSTART_RETRIEVE_SERIAL'] === '1') await notesP;
+  const filesP = timed(async () => index
+    ? retrieveFiles(index, root, req, cacheDir)
+    : { terms: [] as string[], files: [] as RetrievedFile[], state: { ranker: 'none' as const, reason: 'no-index' } as RetrieveResult['state']['files'] });
+  const [[n, msN], [f, msF]] = await Promise.all([notesP, filesP]);
   return {
     mode: req.mode,
     query: { notes: nq, fileTerms: f.terms },
     notes: n.notes, files: f.files,
     state: { notes: n.state, files: f.state },
-    ms: { notes: tn - t0, files: tf - tn, total: tf - t0 },
+    ms: { notes: msN, files: msF, total: Date.now() - t0 },
   };
 }
