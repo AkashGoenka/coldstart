@@ -43,7 +43,7 @@ import { initialState, step } from "./trigger.mjs";
 import { loadIgnore } from "./ignore.mjs";
 import { buildCapturePayload } from "./capture-payload.mjs";
 import {
-  worklistEntries, freshNotedSet, gitHead, logCaptureEvent, writePendingCapture, findRepoRoot,
+  worklistEntries, freshNotedSet, gitHead, headMovedByCommit, logCaptureEvent, writePendingCapture, findRepoRoot,
 } from "./elicit-core.mjs";
 import { cursorRoot } from "./cursor-input.mjs";
 
@@ -169,7 +169,10 @@ process.on("unhandledRejection", (e) => { log(`unhandled ${e?.stack || e}`); pro
 
     // --- Main path: trigger state machine -------------------------------------
     const head = gitHead(root);
-    const headDrift = Boolean(state.head && head && head !== state.head);
+    // only a COMMIT is a task boundary: a checkout or pull (often in another terminal) just re-bases the fingerprint
+    const headMoved = Boolean(state.head && head && head !== state.head);
+    const headDrift = headMoved && headMovedByCommit(root, state.head);
+    if (headMoved && !headDrift) log(`HEAD moved without a commit session=${sid} ${state.head.slice(0, 7)}→${head.slice(0, 7)}: no drift fire`);
     state.head = head || state.head;
 
     const stats = segmentStatsCursor(segment);

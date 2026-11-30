@@ -128,6 +128,27 @@ export function gitHead(root) {
   } catch { return ""; }
 }
 
+/** Did HEAD get from `oldHead` to its current position through a COMMIT (commit / amend / merge / revert), rather
+ *  than only a checkout, pull, reset or rebase? Head-drift is a task boundary only for a commit: a branch switch or
+ *  `git pull` in another terminal used to block every open session (score 5, 2 partial reads, 2026-11-30). Walks the
+ *  HEAD reflog newest-first back to the latest entry that landed on `oldHead`. Can't tell (no reflog, oldHead not in
+ *  the last 100 moves, git error) → true, the old behavior. */
+export function headMovedByCommit(root, oldHead) {
+  let out;
+  try {
+    out = execFileSync("git", ["reflog", "-n", "100", "--format=%H%x00%gs", "HEAD"], {
+      cwd: root, encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"], windowsHide: true,
+    });
+  } catch { return true; }
+  for (const line of out.split("\n")) {
+    if (!line) continue;
+    const [hash, subject = ""] = line.split("\0");
+    if (hash === oldHead) return false;
+    if (/^(commit|revert)\b/.test(subject)) return true;
+  }
+  return true;
+}
+
 // --- Capture metrics -----------------------------------------------------------
 export function logCaptureEvent(root, event) {
   // Never create .coldstart/ in a dir that is not already a coldstart repo.

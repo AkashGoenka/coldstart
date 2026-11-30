@@ -72,6 +72,13 @@ function loadRegistrations() {
     const r = readJson(join(dir, f));
     if (!r?.root || !r?.cacheDir) continue;
     const have = repos.get(r.root);
+    // repo folder deleted: drop its registration, or every daemon start reconciles it forever and backfills a
+    // not-yet-embedded one from its leftover index cache. A repo already tracked keeps running (it drains). A repo
+    // that comes back (remounted drive) re-registers on its keeper's next save (notifyEmbedder → registerRepo).
+    if (!have && !existsSync(r.root)) {
+      try { unlinkSync(join(dir, f)); log(`dropped registration of missing repo ${r.root}`); } catch { /* best effort */ }
+      continue;
+    }
     if (!have) repos.set(r.root, { root: r.root, cacheDir: r.cacheDir, queue: [], pending: [], total: 0, done: 0, status: "registered", reconcile: true });
     else if (have.cacheDir !== r.cacheDir) { // re-registered elsewhere (keeper --cache-dir): follow it to the new store
       flush(have);

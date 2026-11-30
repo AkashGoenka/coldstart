@@ -123,6 +123,24 @@ describe.skipIf(!HAVE_MODEL)('embedder daemon lifecycle (real model)', () => {
     expect(v.reduce((a, x, j) => a + x * fresh[j], 0)).toBeGreaterThan(0.9999);
   }, 120_000);
 
+  it('a repo whose folder was deleted is unregistered on the next start, not re-embedded from its leftover cache', async () => {
+    linkModel(models); makeCache(['alpha beta', 'gamma delta']);
+    await notifyEmbedder('sketches-saved', root, cacheDir);
+    await until(async () => (await repoStatus())?.status === 'done');
+    await stopAll();
+    const regs = join(home, 'embedder', 'repos');
+    expect(readdirSync(regs)).toHaveLength(1);
+    rmSync(join(vectorsDir(cacheDir)), { recursive: true, force: true }); // "deleted before it finished embedding"
+    rmSync(root, { recursive: true, force: true }); // the cache dir is left behind, as a real `rm -rf repo` does
+    expect(await ensureEmbedder()).toBe('spawned');
+    await until(async () => (await status())?.model?.status === 'ready');
+    await wait(300);
+    expect(readdirSync(regs)).toHaveLength(0);
+    expect(await repoStatus()).toBeUndefined();
+    expect(existsSync(vectorsDir(cacheDir))).toBe(false); // nothing embedded for the dead repo
+    expect(readFileSync(join(home, 'embedder', 'embedder.log'), 'utf8')).toMatch(/dropped registration of missing repo/);
+  }, 120_000);
+
   it('B1: answers pings while a long inference runs, so clients never spawn a second daemon', async () => {
     linkModel(models); makeCache(['x']);
     await notifyEmbedder('sketches-saved', root, cacheDir);
