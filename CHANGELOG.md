@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The Stop hook no longer blocks with a "Notebook capture point" just because you switched branches or pulled
+  (often in another terminal). Only a commit since the last stop counts as a task boundary now.
+- The embedder daemon drops the registration of a repo whose folder was deleted, instead of reconciling it on every
+  start and embedding it from its leftover index cache.
+
 ## [3.0.0] - 2026-11-30
 
 coldstart now orients the agent before it starts digging: matching notes and files at the prompt,
