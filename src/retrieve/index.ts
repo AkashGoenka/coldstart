@@ -193,7 +193,9 @@ async function retrieveFiles(index: CodebaseIndex, root: string, req: RetrieveRe
   [...fr.ranked].sort((a, b) => fr.score(b[0]) - fr.score(a[0]) || a[0].localeCompare(b[0])).forEach(([rel], i) => lexPos.set(rel, i + 1));
   const files = fr.ranked
     .map(([rel]) => rel)
-    .filter((rel) => { const f = index.files.get(rel)!; return (req.tests || !f.isTestFile) && !isVendorOrMinified(rel, f) && !shown.has(rel); })
+    // prompt mode hides .md: broad docs (CHANGELOG, CLAUDE.md) match any prose prompt's nouns and crowd out code
+    // (v-recall1 first prompts, gold file in top 3: real 9→14/40, Arches 10→11/14, coldstart onboarding unchanged)
+    .filter((rel) => { const f = index.files.get(rel)!; return (req.tests || !f.isTestFile) && !isVendorOrMinified(rel, f) && !shown.has(rel) && !(req.mode === 'prompt' && /\.md$/i.test(rel)); })
     .slice(0, max)
     .map((rel) => ({ path: rel, lexRank: lexPos.get(rel)!, lexScore: +fr.score(rel).toFixed(4) }));
   const why = fr.rerankW <= 0 ? 'identifier-query' : embedderDisabled() ? 'embedder-not-opted-in' : 'rerank-unavailable';

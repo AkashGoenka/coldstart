@@ -24,9 +24,11 @@
  * path, and then every unseen note is hint-eligible.
  */
 import { phrasesFor, readSurface, type Surface } from '../../hooks/surface.mjs';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { CodebaseIndex } from '../types.js';
-import { retrieve, prevExchange, type RetrieveResult } from './index.js';
+import { isVendorOrMinified } from '../indexer/vendor.js';
+import { retrieve, prevExchange, type RetrieveResult, type RetrievedNote } from './index.js';
 import { kbSearch, renderCompactPage } from '../kb/search.js';
 import { notebookExists, logMetric } from '../kb/store.js';
 import { loadKbNotesIndex } from '../kb/notes-index.js';
@@ -166,6 +168,40 @@ export function renderHint(titles: string[], surface: Surface = 'cli'): string {
 
 const tick = (s: string) => `\`${s}\``;
 
+/** Words of a text: identifiers split (camelCase, snake, path), lowercased, plural-folded. */
+function wordSet(s: string): Set<string> {
+  const fold = (w: string) => (w.length > 4 ? w.replace(/ies$/, 'y').replace(/(sses|shes|ches|xes)$/, (m) => m.slice(0, -2)).replace(/([^s])s$/, '$1') : w);
+  return new Set(s.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1).map(fold));
+}
+
+/** Ids of the notes whose rendered text shares at least one word with the prompt's find terms. Unreadable note → kept. */
+export function sharesAWord(root: string, prompt: string, notes: RetrievedNote[]): Set<string> {
+  const q = wordSet(reducePrompt(prompt).terms.join(' '));
+  return new Set(notes.filter((n) => {
+    let text: string;
+    try { text = readFileSync(join(root, n.path), 'utf8'); } catch { return true; }
+    const w = wordSet(text);
+    for (const t of q) if (w.has(t)) return true;
+    return false;
+  }).map((n) => n.id));
+}
+
+/** The shown notes' anchor files placed right after find's #1 (deduped, indexed, non-test, non-vendor, non-.md). */
+export function promoteAnchors(r: RetrieveResult, index: CodebaseIndex, noteIds: string[], max: number): RetrieveResult {
+  const byId = new Map(r.notes.map((n) => [n.id, n]));
+  const anchors = noteIds.flatMap((id) => byId.get(id)?.anchors ?? []).filter((p) => {
+    const f = index.files.get(p);
+    return !!f && !f.isTestFile && !isVendorOrMinified(p, f) && !/\.md$/i.test(p);
+  });
+  if (!anchors.length) return r;
+  const seen = new Set<string>(), files: RetrieveResult['files'] = [];
+  const push = (f: RetrieveResult['files'][number]) => { if (!seen.has(f.path) && files.length < max) { seen.add(f.path); files.push(f); } };
+  r.files.slice(0, 1).forEach(push);
+  for (const p of anchors) push({ path: p, lexRank: 0, lexScore: 0 }); // lexRank 0 = came from a note, not find
+  r.files.slice(1).forEach(push);
+  return { ...r, files };
+}
+
 function filesBlock(r: RetrieveResult, index: CodebaseIndex, surface: Surface): string {
   if (!r.files.length) return '';
   const terms = new Set(r.query.fileTerms.map((t) => t.toLowerCase()));
@@ -229,7 +265,11 @@ export async function recall(root: string, index: CodebaseIndex | null, req: Rec
     id: n.id, title: n.title, type: n.type, rank: i + 1, score: n.score, ...(n.raw !== undefined ? { raw: n.raw } : {}), source: n.source,
     facts: tx ? sessionFacts(tx, { id: n.id, file: n.id, anchors: n.anchors }, root, nowTs) : null,
   }));
-  const d = decide(pc, candidates);
+  // First prompt: drop a note that shares no word with the prompt's terms (v-recall1: removes ~10% of wrong notes,
+  // lost 1 right note of 85). Files still ride on a first prompt when every note is dropped (see `fb` below).
+  const firstPrompt = pc.prompts === 0;
+  const kept = firstPrompt && r ? sharesAWord(root, text, r.notes) : null;
+  const d = decide(pc, kept ? candidates.filter((c) => kept.has(c.id)) : candidates);
 
   let notesPage = '', noteIds: string[] = [], hint = '', hintedIds: string[] = [];
   if (d.action === 'show' && d.ids.length) {
@@ -240,9 +280,13 @@ export async function recall(root: string, index: CodebaseIndex | null, req: Rec
     hintedIds = d.ids;
     hint = renderHint(d.ids.map((id) => byId.get(id)!.title), readSurface(root));
   }
-  // files ride only on 'show' (orient / new topic); a follow-up's files are the agent's to ask for
-  const fb = d.action === 'show' && index && r ? filesBlock(r, index, readSurface(root)) : '';
-  const files = fb && r ? r.files.map((f) => f.path) : [];
+  // files ride on 'show' (orient / new topic) and on EVERY first prompt (even when no note survives: young notebooks,
+  // no notebook); a follow-up's files are the agent's to ask for. On a first prompt the shown notes' anchor files go
+  // right AFTER find's #1, never above it (v-recall1: above find broke find's right answer far more often when the
+  // right file had no note yet).
+  const rf = r && index && firstPrompt && noteIds.length ? promoteAnchors(r, index, noteIds, req.maxFiles ?? RECALL_MAX_FILES) : r;
+  const fb = (d.action === 'show' || firstPrompt) && index && rf ? filesBlock(rf, index, readSurface(root)) : '';
+  const files = fb && rf ? rf.files.map((f) => f.path) : [];
 
   const memory: RecallMemory = {
     prompts: mem.prompts + 1,
