@@ -18,7 +18,7 @@
  * out-rank lookalikes. The skill instructs the agent to pass every salient
  * identifier from the task — that is the load-bearing half of this command.
  */
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import type { CodebaseIndex, IndexedFile, SymbolNode } from '../types.js';
 import type { FoldedNote } from '../kb/types.js';
@@ -28,7 +28,8 @@ import { loadAll, notebookExists } from '../kb/store.js';
 import { NOTES_REL } from '../kb/raw-log.js';
 import { stampAnchors } from '../kb/freshness.js';
 import { isVendorOrMinified } from '../indexer/vendor.js';
-import { applyOrder, queryShape, rerankTop, W_PROMPT, W_PROSE, type RerankResult } from '../embedder/rerank.js';
+import { applyOrder, prefetchQueryVec, queryShape, rerankTop, W_PROMPT, W_PROSE, type RerankResult } from '../embedder/rerank.js';
+import { embedderDisabled } from '../../hooks/embed-client.mjs';
 
 /**
  * Candidate search is portable by design — no hard dependency on any external
@@ -162,6 +163,16 @@ function computeImportRelations(index: CodebaseIndex, candidates: string[]): Map
   return rels;
 }
 
+/** A file's symbol names, lowercased + separator-folded ONCE (keyed on the symbols array, so a re-parsed file is
+ * folded afresh). The name channel tests every term against every symbol of every file, in three places; folding per
+ * test was ~350 ms of a 13-term JMRI prompt. */
+const foldedNamesCache = new WeakMap<readonly { name: string }[], string[]>();
+function foldedNames(file: { symbols: readonly { name: string }[] }): string[] {
+  let v = foldedNamesCache.get(file.symbols);
+  if (!v || v.length !== file.symbols.length) { v = file.symbols.map((s) => foldSep(s.name.toLowerCase())); foldedNamesCache.set(file.symbols, v); }
+  return v;
+}
+
 /** Separator-fold for the NAME/PATH/SYMBOL channels: query vocabulary and code
  * naming disagree on separators for the same compound — `spatial-view` vs
  * `spatial_view` vs `SpatialView` vs `spatialview` are one concept. Folding
@@ -286,28 +297,82 @@ function decodeLikeRg(buf: Buffer): string {
   return buf.toString('utf8');
 }
 
-/** fileId → indices (into `lowers`) of the terms its body contains; null on rg SPAWN failure. */
-function scanCombinedRg(rg: RgBinary, root: string, index: CodebaseIndex, lowers: readonly string[]): Promise<Map<string, number[]> | null> {
+/**
+ * Which of `lowers` occur in an already-lowercased text, in ONE pass. Replaces one `includes()` per term: a term the
+ * file lacks cost a full read of the file each, so 13 terms meant ~12 full scans per file (JMRI, 20.8k files /
+ * 262 MB: 1252 ms → 485 ms, identical sets). Exact, not an approximation: the regex reports the leftmost match and
+ * the scan restarts one char after each match START, so every position where any term begins is visited; at a
+ * position the longest term wins (alternation is longest-first) and every shorter term that is its prefix is marked
+ * with it ("codebase" also marks "code"). Stops once every term not in `skip` is found. Returns ascending indices.
+ */
+export function makeTermMatcher(lowers: readonly string[]): (text: string, skip?: ReadonlySet<number>) => number[] {
+  const idxsOf = new Map<string, number[]>();
+  lowers.forEach((t, k) => { const a = idxsOf.get(t); if (a) a.push(k); else idxsOf.set(t, [k]); });
+  const always = idxsOf.get('') ?? []; // includes('') is always true
+  const distinct = [...idxsOf.keys()].filter((t) => t).sort((a, b) => b.length - a.length);
+  const marks = new Map<string, number[]>(); // matched text → every term index it proves present
+  for (const t of distinct) marks.set(t, distinct.filter((p) => t.startsWith(p)).flatMap((p) => idxsOf.get(p)!));
+  const re = distinct.length ? new RegExp(distinct.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g') : null;
+  return (text, skip) => {
+    const found = new Set<number>(always);
+    let need = 0;
+    for (let k = 0; k < lowers.length; k++) if (!found.has(k) && !skip?.has(k)) need++;
+    if (re && need > 0) {
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(text))) {
+        for (const k of marks.get(m[0])!) if (!found.has(k)) { found.add(k); if (!skip?.has(k)) need--; }
+        if (need === 0) break;
+        re.lastIndex = m.index + 1;
+      }
+    }
+    return [...found].sort((a, b) => a - b);
+  };
+}
+
+/** fileId → indices (into `lowers`) of the terms its body contains; null on rg SPAWN failure. `known(rel)` = term
+ * indices the file already has from its path/symbol names: they add nothing to its term SET, so the body scan may
+ * stop without proving them (it still reports them when it happens to see them). */
+function scanCombinedRg(rg: RgBinary, root: string, index: CodebaseIndex, lowers: readonly string[], known?: (rel: string) => ReadonlySet<number> | undefined): Promise<Map<string, number[]> | null> {
+  const match = makeTermMatcher(lowers);
   const args = ['-l', '-i', '-F', '-j', String(COMBINED_SCAN_THREADS)];
   for (const t of lowers) args.push('-e', t);
   args.push('--', '.');
+  // STREAMED: each path is read + matched as rg prints it, so the Node pass runs while rg is still walking the repo
+  // instead of after it (rg -l alone ≈ 0.45 s on JMRI, idle time for Node when it waited for the whole list).
+  // Worker threads were measured and rejected 2026-11-30 (JMRI, 25 prompts): 1 worker slower, 2 workers -210 ms for
+  // +650 ms CPU, 3-4 no further gain (rg's walk + this thread's dispatch become the floor).
   return new Promise((resolve) => {
-    execFile(rg.bin, args, { cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, windowsHide: true, ...(rg.argv0 ? { argv0: rg.argv0 } : {}) },
-      (err, stdout) => {
-        if (err && typeof (err as { code?: unknown }).code === 'string') return resolve(null);
-        const out = new Map<string, number[]>();
-        for (const line of (stdout ?? '').split('\n')) {
-          const rel = normalizeScanPath(line);
-          const file = rel ? index.files.get(rel) : undefined;
-          if (!file) continue; // only indexed files count (same as add())
-          let text: string;
-          try { text = foldForMatch(decodeLikeRg(readFileSync(file.path))); } catch { continue; }
-          const idxs: number[] = [];
-          for (let k = 0; k < lowers.length; k++) if (text.includes(lowers[k])) idxs.push(k);
-          if (idxs.length) out.set(rel, idxs);
-        }
-        resolve(out);
-      });
+    const out = new Map<string, number[]>();
+    let buf = '';
+    let settled = false;
+    const onLine = (line: string): void => {
+      const rel = normalizeScanPath(line);
+      const file = rel ? index.files.get(rel) : undefined;
+      if (!file) return; // only indexed files count (same as add())
+      let text: string;
+      try { text = foldForMatch(decodeLikeRg(readFileSync(file.path))); } catch { return; }
+      const idxs = match(text, known?.(rel));
+      if (idxs.length) out.set(rel, idxs);
+    };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(rg.bin, args, { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], ...(rg.argv0 ? { argv0: rg.argv0 } : {}) });
+    } catch { resolve(null); return; }
+    child.stdout!.setEncoding('utf8');
+    child.stdout!.on('data', (d: string) => {
+      buf += d;
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) >= 0) { onLine(buf.slice(0, nl)); buf = buf.slice(nl + 1); }
+    });
+    // spawn-level failure (ENOENT/EACCES) → null, so the caller re-resolves the searcher (as before)
+    child.on('error', () => { if (!settled) { settled = true; resolve(null); } });
+    child.on('close', () => {
+      if (settled) return;
+      settled = true;
+      if (buf) onLine(buf);
+      resolve(out);
+    });
   });
 }
 
@@ -341,12 +406,29 @@ export async function collectCoverage(index: CodebaseIndex, root: string, terms:
 
   const lowers = terms.map((t) => t.toLowerCase());
 
+  // (B) is index-only, so it is computed first: a term a file already has by path/symbol name needs no body proof
+  // (the body scan below may stop without it). It is still ADDED after (A), as before.
+  const folded = lowers.map(foldSep);
+  const nameHits = new Map<string, Set<number>>();
+  for (const [rel, file] of index.files.entries()) {
+    const fpath = foldSep(rel.toLowerCase());
+    for (let i = 0; i < terms.length; i++) {
+      const t = folded[i];
+      if (fpath.includes(t) || foldedNames(file).some((n) => n.includes(t))) {
+        let s = nameHits.get(rel);
+        if (!s) { s = new Set(); nameHits.set(rel, s); }
+        s.add(i);
+      }
+    }
+  }
+  const known = (rel: string): ReadonlySet<number> | undefined => nameHits.get(rel);
+
   // (A) body-content matches — what grep sees.
   let searcher = pickSearcher(root);
   // false = the persisted rg failed to SPAWN (vanished); nothing has been added yet in that case
   const scanOnce = async (s: Exclude<Searcher, { kind: 'node' }>): Promise<boolean> => {
     if (s.kind === 'rg' && useCombinedScan(terms)) {
-      const hit = await scanCombinedRg(s.rg, root, index, lowers);
+      const hit = await scanCombinedRg(s.rg, root, index, lowers, known);
       if (!hit) return false;
       for (const [rel, idxs] of hit) for (const k of idxs) add(rel, terms[k]);
       return true;
@@ -370,12 +452,11 @@ export async function collectCoverage(index: CodebaseIndex, root: string, terms:
   }
   if (searcher.kind === 'node') {
     // Pure-Node fallback: one read per indexed file, all terms tested at once.
+    const match = makeTermMatcher(lowers);
     for (const [rel, file] of index.files.entries()) {
       let text: string;
       try { text = readFileSync(file.path, 'utf8').toLowerCase(); } catch { continue; }
-      for (let i = 0; i < terms.length; i++) {
-        if (text.includes(lowers[i])) add(rel, terms[i]);
-      }
+      for (const i of match(text, known(rel))) add(rel, terms[i]);
     }
   }
 
@@ -384,17 +465,8 @@ export async function collectCoverage(index: CodebaseIndex, root: string, terms:
   // or a declared symbol name is invisible to a body-content grep; without this
   // it sinks into a wall of equal-coverage lookalikes. This restores the
   // declared-name index that the two-tool GO surface ranked on.
-  // Separator-folded: `spatial-view` must hit `spatial_view_…filter.py`.
-  const folded = lowers.map(foldSep);
-  for (const [rel, file] of index.files.entries()) {
-    const fpath = foldSep(rel.toLowerCase());
-    for (let i = 0; i < terms.length; i++) {
-      const t = folded[i];
-      if (fpath.includes(t) || file.symbols.some((s) => foldSep(s.name.toLowerCase()).includes(t))) {
-        add(rel, terms[i]);
-      }
-    }
-  }
+  // Separator-folded: `spatial-view` must hit `spatial_view_…filter.py`. Computed above (nameHits).
+  for (const [rel, idxs] of nameHits) for (const i of [...idxs].sort((a, b) => a - b)) add(rel, terms[i]);
   return coverage;
 }
 
@@ -653,6 +725,12 @@ export interface FileRanking {
 export async function rankFiles(index: CodebaseIndex, root: string, rawQuery: string, opts: FindOpts = {}): Promise<FileRanking | { empty: 'no-terms' | 'no-match'; terms: string[] }> {
   const terms = parseTerms(rawQuery);
   if (terms.length === 0) return { empty: 'no-terms', terms };
+  // The re-rank's query vector is requested BEFORE the scan so the daemon round trip (~100 ms) overlaps it instead of
+  // following it. Same vector, same order; COLDSTART_RETRIEVE_SERIAL=1 restores ask-after-scan (A/B).
+  const rerankW = opts.embedQuery !== undefined ? W_PROMPT : queryShape(rawQuery) === 'prose' ? W_PROSE : 0;
+  const queryVec = rerankW > 0 && !embedderDisabled() && process.env['COLDSTART_RETRIEVE_SERIAL'] !== '1'
+    ? prefetchQueryVec(opts.embedQuery ?? rawQuery, Math.max(opts.rerankBudgetMs ?? 300, 2500))
+    : undefined;
 
   // 1. grep-recall: term → indexed files, accumulate distinct-term coverage.
   const coverage = await collectCoverage(index, root, terms);
@@ -690,7 +768,7 @@ export async function rankFiles(index: CodebaseIndex, root: string, rawQuery: st
     for (let k = 0; k < terms.length; k++) {
       const t = flterms[k];
       if (!t) continue;
-      if (file.symbols.some((s) => foldSep(s.name.toLowerCase()).includes(t))) boost += NAME_W * idf(terms[k]);
+      if (foldedNames(file).some((n) => n.includes(t))) boost += NAME_W * idf(terms[k]);
       if (fpathLow.includes(t)) boost += PATH_W * idf(terms[k]);
     }
     v = coverage.get(rel)!.size * 3 + boost / maxIdf;
@@ -706,10 +784,9 @@ export async function rankFiles(index: CodebaseIndex, root: string, rawQuery: st
 
   // Embedding re-rank of the top 25 (src/embedder/rerank.ts): prose-shaped agent queries, or prompt-time injection
   // (embedQuery). Needs the embedder opt-in; anything missing → null → today's order, untouched.
-  const rerankW = opts.embedQuery !== undefined ? W_PROMPT : queryShape(rawQuery) === 'prose' ? W_PROSE : 0;
   const rr = rerankW > 0
     ? await rerankTop(index, root, ranked.map(([rel]) => rel), {
-        weight: rerankW, queryText: opts.embedQuery ?? rawQuery, cacheDir: opts.cacheDir, budgetMs: opts.rerankBudgetMs,
+        weight: rerankW, queryText: opts.embedQuery ?? rawQuery, cacheDir: opts.cacheDir, budgetMs: opts.rerankBudgetMs, queryVec,
       })
     : null;
   if (rr) ranked = applyOrder(ranked, ([rel]) => rel, rr.order);
@@ -742,7 +819,7 @@ export async function buildRichPage(index: CodebaseIndex, root: string, rawQuery
     for (const tgt of index.outEdges.get(rel) ?? []) {
       if (foldSep(tgt.toLowerCase()).includes(tl)) return tgt;
       const tf = index.files.get(tgt);
-      if (tf && tf.symbols.some((s) => foldSep(s.name.toLowerCase()).includes(tl))) return tgt;
+      if (tf && foldedNames(tf).some((n) => n.includes(tl))) return tgt;
     }
     return null;
   };
@@ -774,7 +851,7 @@ export async function buildRichPage(index: CodebaseIndex, root: string, rawQuery
       for (let k = 0; k < terms.length; k++) {
         const t = flterms[k];
         if (!t) continue;
-        if (file.symbols.some((s) => foldSep(s.name.toLowerCase()).includes(t))) defines.push(terms[k]);
+        if (foldedNames(file).some((n) => n.includes(t))) defines.push(terms[k]);
         if (fpathLow.includes(t)) inPath.push(terms[k]);
       }
       // does a DISCRIMINATING term bind to a declared symbol here? (Signal 1)
@@ -835,7 +912,7 @@ export async function buildRichPage(index: CodebaseIndex, root: string, rawQuery
     for (let k = 0; k < terms.length; k++) {
       const t = terms[k];
       if (!matched.has(t)) continue;
-      if (file.symbols.some((s) => foldSep(s.name.toLowerCase()).includes(flterms[k]))) { declares.push(t); continue; }
+      if (foldedNames(file).some((n) => n.includes(flterms[k]))) { declares.push(t); continue; }
       if (fpathLow.includes(flterms[k])) { inPath.push(t); continue; }
       if (!rareSet.has(t)) continue; // common body-only term → noise, omit
       const tgt = importTargetFor(rel, t);

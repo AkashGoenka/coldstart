@@ -46,6 +46,15 @@ export interface RerankOpts {
   queryText: string;
   cacheDir?: string;
   budgetMs?: number;
+  /** the query vector, requested EARLY (prefetchQueryVec) so the daemon round trip overlaps find's scan; null → asked
+   * again here, as before (a cold daemon may have come up meanwhile) */
+  queryVec?: Promise<Float32Array | null>;
+}
+
+/** Ask the daemon for the code_query vector now and use it later; never rejects (null = no vector). */
+export function prefetchQueryVec(text: string, budgetMs = 300): Promise<Float32Array | null> {
+  return embedTexts([text.slice(0, TOKEN_CAPS.code_query * 8)], 'code_query', { connectMs: 200, budgetMs })
+    .then((v) => v?.[0] ?? null, () => null);
 }
 
 /** Re-rank the first RERANK_TOP non-test paths of `ranked`. Returns null when it can't (see header). */
@@ -74,7 +83,8 @@ export async function rerankTop(index: CodebaseIndex, root: string, ranked: read
   if (withVec.length < Math.max(2, eligible * MIN_VECTOR_SHARE)) return null;
 
   // code_query is truncated at its token cap by the daemon; cap chars too so a pasted log doesn't ship megabytes
-  const q = await embedTexts([o.queryText.slice(0, TOKEN_CAPS.code_query * 8)], 'code_query', { connectMs: 200, budgetMs: o.budgetMs ?? 300 });
+  const pre = o.queryVec ? await o.queryVec : null;
+  const q = pre ? [pre] : await embedTexts([o.queryText.slice(0, TOKEN_CAPS.code_query * 8)], 'code_query', { connectMs: 200, budgetMs: o.budgetMs ?? 300 });
   // warm the daemon for next time without waiting here; a CLI caller awaits settleWarm() before it exits
   // (process.exit right after find would otherwise kill the spawn — B1, verifier 2026-11-17)
   if (!q) { warm = ensureEmbedder().catch(() => undefined); return null; }

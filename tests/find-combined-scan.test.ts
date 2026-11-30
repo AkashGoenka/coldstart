@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import { collectCoverage } from '../src/server/find.js';
+import { collectCoverage, makeTermMatcher } from '../src/server/find.js';
 import type { CodebaseIndex } from '../src/types.js';
 
 /**
@@ -54,6 +54,8 @@ describe('find combined rg scan = per-term scans', () => {
     'src/utf16be.ts': utf16be('export const b = "quokkafy";\n'),
     'src/utf8bom.ts': '﻿export const m = "quokkafy zebracorn";\n',
     'src/plain.ts': 'export const p = "nothing to see";\n',
+    'src/prefix.ts': 'export const x = codebase;\n',
+    'src/codebase/named.ts': 'export const y = 1;\n',
   });
 
   it.each([
@@ -63,6 +65,10 @@ describe('find combined rg scan = per-term scans', () => {
     [['frobnicate', 'zebracorn']],
     [['quokkafy', 'zebracorn', 'frobnicate']],
     [['ogix', 'pane', 'elvin', 'tate']],
+    [['code', 'codebase', 'base']],
+    [['codebase', 'named', 'export']],
+    [['panel', 'logix', 'elog', 'nelo']],
+    [['ase', 'codeb', 'debase', 'const']],
   ])('identical table for %j', async (terms) => {
     const { perterm, combined } = await bothModes(index(), terms);
     expect(combined).toEqual(perterm);
@@ -74,5 +80,36 @@ describe('find combined rg scan = per-term scans', () => {
     expect(combined['src/utf16be.ts']).toEqual(['quokkafy']);
     expect(combined['src/utf16le.ts']).toEqual(['frobnicate']);
     expect(combined['src/plain.ts']).toBeUndefined();
+  });
+});
+
+describe('makeTermMatcher = one includes() per term', () => {
+  const naive = (text: string, lowers: string[]) => lowers.flatMap((t, k) => (text.includes(t) ? [k] : []));
+
+  it('marks a shorter term that starts where a longer one matched (code ⊂ codebase)', () => {
+    expect(makeTermMatcher(['code', 'codebase', 'base'])('x codebase y')).toEqual([0, 1, 2]);
+  });
+  it('finds overlapping terms (panel / logix in panelogix) and repeated or regex-special terms', () => {
+    expect(makeTermMatcher(['panel', 'logix', 'panel', 'a.b', 'c++'])('panelogix a.b c++')).toEqual([0, 1, 2, 3, 4]);
+    expect(makeTermMatcher(['a.b'])('axb')).toEqual([]);
+  });
+  it('treats an empty term as always present, like includes("")', () => {
+    expect(makeTermMatcher(['', 'zz'])('abc')).toEqual([0]);
+  });
+  it('may stop early without proving skipped terms, but never drops an unskipped one', () => {
+    const m = makeTermMatcher(['jmri', 'decoder', 'cv8']);
+    const r = m('jmri decoder cv8', new Set([0]));
+    expect(r).toEqual(expect.arrayContaining([1, 2]));
+    expect(m('decoder only', new Set([0]))).toEqual([1]);
+  });
+  it('agrees with includes() on random texts and term sets', () => {
+    let seed = 7;
+    const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+    const word = () => Array.from({ length: 1 + rnd(4) }, () => 'abc'[rnd(3)]).join('');
+    for (let i = 0; i < 3000; i++) {
+      const lowers = Array.from({ length: 1 + rnd(8) }, word);
+      const text = Array.from({ length: rnd(40) }, () => 'abc '[rnd(4)]).join('');
+      expect(makeTermMatcher(lowers)(text)).toEqual(naive(text, lowers));
+    }
   });
 });
