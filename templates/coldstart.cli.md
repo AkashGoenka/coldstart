@@ -15,7 +15,6 @@ lives → `coldstart kb search "<question>"` (below); the file → `gs`.
 
 ## Load-bearing flags
 - `find --path GLOB` — scope to a glob (`--path 'app/**/*.py'`); `,` to combine, `!` to exclude.
-- `find --tests` — include test files (excluded by default).
 - `gs --match TERM` — on a god-file, filter to one area (`--match tile`); `a|b` = OR, `/regex/` = regex.
 - `gs --view symbols|imports|importers|callers` — one section instead of the full page.
 - `gs <file> --symbol a,b` — deliver named method bodies inline + caller/callee pointers.
@@ -51,7 +50,7 @@ one Read away. You meet it in three places:
   For per-symbol detail and the flows through the file, open the note at its `full note:` path.
 - **Orientation at the start of a session** (and when you change topic) — notes and files coldstart
   ranked for your prompt by meaning. A starting point, not the answer: open a note if it fits, then run
-  `coldstart find` with the exact names you now know (test files are not included) before reaching for grep.
+  `coldstart find` with the exact names you now know (this list leaves test files out; `find` includes them) before reaching for grep.
 - **`coldstart kb search "<question>"`** — ASK it a question in one sentence: what you want to know,
   in plain words, plus the names you already know (`kb search "how does the keeper decide between
   patching and rebuilding the index"`). It returns the matching notes (title + freshness + path +
