@@ -703,6 +703,11 @@ export interface FindOpts {
   embedQuery?: string;
   cacheDir?: string;
   rerankBudgetMs?: number;
+  /** reuse a ranking already computed for this query (prompt-time recall ranked files first) — no second scan */
+  ranking?: FileRanking;
+  /** blocks-only mode (prompt-time recall): render find's top-file block (▸ header, Role, Read, Wired, Summary or
+   *  preview) for exactly these files in this order, nothing else. Files the query never matched are skipped. */
+  blocksFor?: string[];
 }
 
 /** find's ranking, without the page: lexical score + optional embedding re-rank. Shared by `find` (buildRichPage)
@@ -793,8 +798,66 @@ export async function rankFiles(index: CodebaseIndex, root: string, rawQuery: st
   return { terms, coverage, df, nFiles, lterms, flterms, rareTerms, idf, score, ranked, rr, rerankW };
 }
 
+// ---------------------------------------------------------------------------
+// Compact blocks (prompt-time recall's files block, FindOpts.blocksFor). The injection lands on every first prompt,
+// so it keeps what orients (what the file defines, a few Read pointers, Wired, the Summary's first sentence) and
+// drops term bookkeeping and long previews. JMRI 25 prompts 2026-12-05: 5.15 → 2.68 KB mean, same files. `find`
+// itself never uses these.
+// ---------------------------------------------------------------------------
+const COMPACT_ROLE_TERMS = 6, COMPACT_READ_MAX = 3, COMPACT_PREVIEW_LINES = 2, COMPACT_WIRED_MAX = 2, COMPACT_SUMMARY_CHARS = 200;
+
+/** Role: only the `defines` / `named for` clauses (imports/mentions dropped), at most COMPACT_ROLE_TERMS terms in all. */
+export function compactRole(role: string): string {
+  let left = COMPACT_ROLE_TERMS;
+  return role.split('; ').filter((s) => s.startsWith('defines ') || s.startsWith('named for ')).map((s) => {
+    const [head, ...rest] = s.split(' `'), items = rest.map((x) => '`' + x.replace(/,\s*$/, ''));
+    const keep = items.slice(0, Math.max(0, left)); left -= keep.length;
+    return keep.length ? `${head} ${keep.join(', ')}${items.length > keep.length ? ', …' : ''}` : '';
+  }).filter(Boolean).join('; ');
+}
+
+/** Read: the first COMPACT_READ_MAX symbols, `Cls.method [L1-9]` → `method [L1-9]` (the path names the class), + count. */
+export function compactRead(syms: readonly string[]): string {
+  const keep = syms.slice(0, COMPACT_READ_MAX).map((s) => s.replace(/^[A-Za-z_$][\w$]*\.(?=[\w$]+ \[)/, ''));
+  return keep.join(', ') + (syms.length > keep.length ? `, … (+${syms.length - keep.length})` : '');
+}
+
+/** Wired: at most COMPACT_WIRED_MAX names per relation (used by / uses / near). */
+export function compactWired(rt: string): string {
+  return rt.split(' · ').map((seg) => {
+    const names = seg.match(/`[^`]+`/g) ?? [];
+    return names.length > COMPACT_WIRED_MAX ? `${seg.slice(0, seg.indexOf(names[COMPACT_WIRED_MAX]) - 2)}, …` : seg;
+  }).join(' · ');
+}
+
+/** Summary: its first sentence (≤ COMPACT_SUMMARY_CHARS, cut on a word) + the freshness tag and `full note:` path. */
+export function compactSummary(line: string): string {
+  return line.replace(/^(\s*Summary: )(.*?)((?: \[[^\]]*\])?(?: · full note: .*)?)$/, (_m, h: string, body: string, tail: string) => {
+    const first = body.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? body;
+    return h + (first.length > COMPACT_SUMMARY_CHARS ? cutOnWord(first.slice(0, COMPACT_SUMMARY_CHARS)) + ' …' : first) + tail;
+  });
+}
+
+/** Drop the trailing partial word and the whitespace before it; no whitespace at all → unchanged.
+ *  A loop, not `/\s+\S*$/` — that regex is quadratic on whitespace runs (tests/regex-safety). */
+function cutOnWord(s: string): string {
+  const ws = (c: string) => /\s/.test(c);
+  let i = s.length;
+  while (i > 0 && !ws(s[i - 1])) i--;
+  if (i === 0) return s;
+  while (i > 0 && ws(s[i - 1])) i--;
+  return s.slice(0, i);
+}
+
+/** Preview: the first snippet only (its header + at most COMPACT_PREVIEW_LINES body lines); [] when it has no body. */
+export function compactPreview(preview: readonly string[]): string[] {
+  const next = preview.findIndex((l, i) => i > 0 && /^\s{0,4}\S/.test(l)); // the second snippet's header
+  const first = preview.slice(0, next > 0 ? next : preview.length).slice(0, 1 + COMPACT_PREVIEW_LINES);
+  return first.length > 1 ? first : [];
+}
+
 export async function buildRichPage(index: CodebaseIndex, root: string, rawQuery: string, asData = false, via = false, opts: FindOpts = {}): Promise<string> {
-  const fr = await rankFiles(index, root, rawQuery, opts);
+  const fr = opts.ranking ?? await rankFiles(index, root, rawQuery, opts);
   if ('empty' in fr) {
     return fr.empty === 'no-terms'
       ? 'find: no usable terms. Pass the salient identifiers from the task, e.g. `coldstart find ResourceInstance principaluser editable`.'
@@ -960,6 +1023,8 @@ export async function buildRichPage(index: CodebaseIndex, root: string, rawQuery
   // and `| head` truncation now drops whole tail files instead of cutting every file's evidence).
   const detailSet = (codeRanked.length > 0 ? codeRanked : docRanked).slice(0, DETAIL_TOP);
   const candidateList = codeRanked.slice(0, MAX_CANDIDATES_LISTED).map(([rel]) => rel);
+  // blocks-only mode: recall's files (re-ranked, note anchors) may sit outside find's top list; relate them too
+  if (opts.blocksFor) for (const rel of opts.blocksFor) if (coverage.has(rel) && !candidateList.includes(rel)) candidateList.push(rel);
   const candidateSet = new Set(candidateList);
 
   // Pass 1 — import co-citation among the listed candidates (precision relations).
@@ -1012,21 +1077,25 @@ export async function buildRichPage(index: CodebaseIndex, root: string, rawQuery
     );
   }
   const noteMap = buildNoteMap(root, lterms);
-  detailSet.forEach(([rel, ts]) => {
+  // blocks-only mode (prompt-time recall) renders a TRIMMED block: the injection lands on every first prompt, so it
+  // keeps what orients (Summary, Wired, what the file defines, a few Read pointers) and drops term bookkeeping
+  // (Role's imports/mentions) and long previews. `find` itself is unchanged.
+  const compact = !!opts.blocksFor;
+  const detailLines = (rel: string, ts: Set<string>): string[] => {
+    const out: string[] = [];
     const file = index.files.get(rel)!;
-    lines.push('');
-    lines.push(`▸ ${rel}   [${ts.size}/${terms.length}]`);
-    const role = roleText(rel);
-    if (role) lines.push(`   Role:  ${role}`);
-    const syms = matchedSymbols(rel);
-    if (syms.length) lines.push(`   Read:  ${syms.join(', ')}`);
+    out.push(`▸ ${rel}   [${ts.size}/${terms.length}]`);
+    const role = compact ? compactRole(roleText(rel)) : roleText(rel);
+    if (role) out.push(`   Role:  ${role}`);
+    const allSyms = matchedSymbols(rel);
+    if (allSyms.length) out.push(`   Read:  ${compact ? compactRead(allSyms) : allSyms.join(', ')}`);
     const rt = relText(rel, via);
-    if (rt) lines.push(`   Wired: ${rt}`);
+    if (rt) out.push(`   Wired: ${compact ? compactWired(rt) : rt}`);
     const noted = noteMap.get(rel);
     let noteSummarized = false;
     if (noted) {
       const nl = noteLine(root, rel, noted, lterms);
-      if (nl.line) lines.push(nl.line);
+      if (nl.line) out.push(compact ? compactSummary(nl.line) : nl.line);
       noteSummarized = nl.summary;
     }
     // A summary-grade note replaces the convergence preview: the walls of
@@ -1034,13 +1103,26 @@ export async function buildRichPage(index: CodebaseIndex, root: string, rawQuery
     // past agent already wrote that answer down. Weak gists (symbol
     // inventory, alias, flow-step role) keep the preview — they don't
     // describe the file's content.
-    if (noteSummarized) return;
+    if (noteSummarized) return out;
     const specToTarget = index.edges
       .filter((e) => e.from === rel)
       .map((e) => ({ spec: e.specifier, target: index.files.get(e.to)?.relativePath ?? e.to }));
     const preview = convergencePreview(file, terms, df, nFiles, specToTarget);
-    if (preview.length) for (const p of preview) lines.push(p);
-    else lines.push('     (no discriminating line — terms appear scattered; open the file)');
+    if (compact) { out.push(...compactPreview(preview)); return out; }
+    if (preview.length) out.push(...preview);
+    else out.push('     (no discriminating line — terms appear scattered; open the file)');
+    return out;
+  };
+  if (opts.blocksFor) {
+    // Wired: relations are computed over find's own candidate list (above), so a block reads the same as in `find`
+    return opts.blocksFor
+      .filter((rel) => coverage.has(rel) && index.files.has(rel))
+      .map((rel) => detailLines(rel, coverage.get(rel)!).join('\n'))
+      .join('\n\n');
+  }
+  detailSet.forEach(([rel, ts]) => {
+    lines.push('');
+    lines.push(...detailLines(rel, ts));
   });
 
   const rest = codeRanked.slice(DETAIL_TOP, MAX_CANDIDATES_LISTED);

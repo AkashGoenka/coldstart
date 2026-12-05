@@ -120,7 +120,8 @@ describe('Cursor transcript capture', () => {
     expect(marker.files['src/helper.py']).toBeUndefined(); // Shell grep = mention, filtered
   });
 
-  it('subagentStop uses agent_transcript_path rather than the main transcript', () => {
+  // A subagent is never asked for notes (2026-12-05); its own transcript's evidence is still recorded in its marker.
+  it('subagentStop records agent_transcript_path evidence (not the main transcript) and stays silent', () => {
     fs.mkdirSync(path.join(root, 'lib'), { recursive: true });
     fs.writeFileSync(path.join(root, 'lib/util.ts'), 'export const useful = true;\n');
     fs.mkdirSync(path.join(root, 'src'), { recursive: true });
@@ -131,9 +132,10 @@ describe('Cursor transcript capture', () => {
       agent_transcript_path: transcript('subagent-transcript.jsonl'),
       hook_event_name: 'subagentStop', subagent_id: `agent-${seq}`,
     });
-    const result = JSON.parse(output);
-    expect(result.followup_message).toContain('lib/util.ts');
-    expect(result.followup_message).not.toContain('src/app.py');
+    expect(output.trim()).toBe('');
+    const marker = JSON.parse(fs.readFileSync(path.join(os.tmpdir(), `coldstart-kb-${sid}-agent-${seq}.json`), 'utf8'));
+    expect(Object.keys(marker.files)).toContain('lib/util.ts');
+    expect(Object.keys(marker.files)).not.toContain('src/app.py');
   });
 
   it('loop_count > 0 fails open (never loops on its own followup_message)', () => {

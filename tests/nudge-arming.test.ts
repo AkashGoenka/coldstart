@@ -117,8 +117,8 @@ describe('kb-recall pre-seeds the nudge state on injection', () => {
 
     const hit = runRecall('Where is the LoadStaging nodegroup cascade handled on graph restore?');
     expect(hit).toContain('additionalContext');
-    // the framing must pair the note with a companion find (anti-under-search)
-    expect(hit).toContain('coldstart find');
+    // the framing no longer names `find` (USER 2026-12-04: short header, files shown as find blocks); the
+    // anti-under-search guard is this pre-seed: an injected session still arms the spiral detectors
     const st = JSON.parse(fs.readFileSync(stateFile(), 'utf8'));
     expect(st.seen_find).toBe(true);
   });
@@ -200,4 +200,37 @@ describe('checkpoint (detector 4) gates on genuine writes', () => {
     for (let i = 0; i < 12; i++) res = call('Read', { file_path: `${dir}/s${i}.py` });
     expect(res?.hookSpecificOutput?.additionalContext).toContain('Checkpoint');
   });
+});
+
+// Subagents get no search-behaviour nudges (2026-12-05): their task comes from the parent, and in the JMRI seed run
+// (15 subagents, 107 nudges) none was followed, the "stop searching" checkpoint included. The suppressed nudge is still
+// logged, marked `suppressed`. Codex shares the same body (Cursor delegates to it), so both handlers are pinned.
+describe('subagents get no search-behaviour nudges', async () => {
+  // @ts-expect-error plain-JS hook module, no types
+  const codex = (await import('../hooks/codex-nudge-handler.mjs')).default;
+  const aid = 'agent-sub1';
+  let dir: string;
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coldstart-subnudge-'));
+    fs.mkdirSync(path.join(dir, '.coldstart/notebook/.raw'), { recursive: true }); // logNudge writes only with a notebook
+  });
+  afterEach(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(findNudgeStatePath(`${sid}_${aid}`), { force: true });
+  });
+
+  for (const [name, h] of [['claude', handle], ['codex', codex]] as const) {
+    it(`${name}: the checkpoint that fires for the main agent is withheld from a subagent and logged as suppressed`, () => {
+      const call = (agent: string | undefined) => (i: number) =>
+        h({ session_id: sid, ...(agent ? { agent_id: agent } : {}), cwd: dir, tool_name: 'Read', tool_input: { file_path: `${dir}/f${i}.py` }, tool_response: 'x' });
+      let sub: unknown = 'unset', main: ReturnType<typeof handle> = null;
+      for (let i = 0; i < 12; i++) sub = call(aid)(i);
+      for (let i = 0; i < 12; i++) main = call(undefined)(i);
+      expect(sub).toBeNull();
+      expect(main?.hookSpecificOutput?.additionalContext).toContain('Checkpoint');
+      const log = fs.readFileSync(path.join(dir, '.coldstart/notebook/.metrics/nudge-log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      expect(log.find((e) => e.agent === aid)).toMatchObject({ detector: 'checkpoint', suppressed: true });
+      expect(log.find((e) => e.agent === 'main')).not.toHaveProperty('suppressed');
+    });
+  }
 });

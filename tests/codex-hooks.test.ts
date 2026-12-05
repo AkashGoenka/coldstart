@@ -91,7 +91,8 @@ describe('Codex rollout capture', () => {
     expect(result.reason).toContain('src/app.py');
   });
 
-  it('SubagentStop uses agent_transcript_path rather than the parent rollout', () => {
+  // A subagent is never asked for notes (2026-12-05); its own rollout's evidence is still recorded in its marker.
+  it('SubagentStop records agent_transcript_path evidence (not the parent rollout) and stays silent', () => {
     fs.mkdirSync(path.join(root, 'lib'), { recursive: true });
     fs.writeFileSync(path.join(root, 'lib/util.ts'), 'export const useful = true;\n');
     const output = run(ELICIT, {
@@ -101,9 +102,10 @@ describe('Codex rollout capture', () => {
       hook_event_name: 'SubagentStop', agent_id: `agent-${seq}`,
       stop_hook_active: false,
     });
-    const result = JSON.parse(output);
-    expect(result.reason).toContain('lib/util.ts');
-    expect(result.reason).not.toContain('src/app.py');
+    expect(output.trim()).toBe('');
+    const marker = JSON.parse(fs.readFileSync(path.join(os.tmpdir(), `coldstart-kb-${sid}-agent-${seq}.json`), 'utf8'));
+    expect(Object.keys(marker.files)).toContain('lib/util.ts');
+    expect(Object.keys(marker.files)).not.toContain('src/app.py');
   });
 
   it('missing transcript data fails open', () => {

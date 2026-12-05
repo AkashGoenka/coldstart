@@ -469,14 +469,21 @@ export default function handle(input) {
   if (msgs.length) {
     msgs.sort((a, b) => a[0] - b[0]);
     const [, , detector = "", pattern = ""] = msgs[0];
+    // Subagents get no search-behaviour nudges (2026-12-05): their task comes from the parent, and in the JMRI
+    // seed run (15 subagents, 107 nudges) none was followed, the checkpoint included. Only the co-change signal
+    // (facts about an edit, not advice) still reaches them. A suppressed nudge is still logged, marked.
+    const deliver = aid ? msgs.filter((m) => m[2] === "co-change") : msgs;
     logNudge(input.cwd, {
       session: sid, agent: aid || "main", detector, tool, pattern: String(pattern).slice(0, 200),
       suggestsKbSearch: /coldstart kb search/.test(msgs[0][1]), call: st.total,
+      ...(deliver[0] === msgs[0] ? {} : { suppressed: true }),
     });
+    if (!deliver.length) return null;
+    if (deliver[0] !== msgs[0]) logNudge(input.cwd, { session: sid, agent: aid, detector: "co-change", tool, pattern: "", suggestsKbSearch: false, call: st.total });
     return {
       hookSpecificOutput: {
         hookEventName: "PostToolUse",
-        additionalContext: msgs[0][1],
+        additionalContext: deliver[0][1],
       },
     };
   }

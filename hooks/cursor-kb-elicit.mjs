@@ -152,18 +152,13 @@ process.on("unhandledRejection", (e) => { log(`unhandled ${e?.stack || e}`); pro
       delta.set(rel, r);
     }
 
-    // --- Subagent path: one-shot, no trigger. Offer once, block-deliver. ------
+    // --- Subagent path: record its evidence, never ask it for notes (2026-12-05; see kb-elicit.mjs). ---
     if (isSubagent) {
       const offered = new Set(Object.keys(state.files));
       const fresh = [...delta.keys()].filter((rel) => !offered.has(rel));
       for (const rel of fresh) state.files[rel] = { ...delta.get(rel), captured: true };
       writeFileSync(marker, JSON.stringify(state));
-      if (!fresh.length) { log(`FAST-EXIT subagent no-new-files session=${sid} agent=${aid}`); process.exit(0); }
-      const entries = worklistEntries(CLI, root, fresh, Object.fromEntries(fresh.map((rel) => [rel, delta.get(rel)])), log);
-      const payload = buildCapturePayload({ root, cli: CLI, sid, aid, entries, envelope: "subagent" });
-      logCaptureEvent(root, { event: "fire", reason: "subagent", session: sid, agent: aid, files: fresh.length, host: "cursor" });
-      log(`FIRE subagent session=${sid} agent=${aid} files=${fresh.length}`);
-      process.stdout.write(JSON.stringify({ followup_message: payload }));
+      log(`SKIP subagent-no-capture session=${sid} agent=${aid} files=${fresh.length}`);
       process.exit(0);
     }
 

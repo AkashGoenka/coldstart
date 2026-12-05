@@ -24,7 +24,7 @@ import { loadAll } from '../kb/store.js';
 import { stampAnchors, anchorsAllMissing } from '../kb/freshness.js';
 import { NOTES_REL } from '../kb/raw-log.js';
 import { kbSearch } from '../kb/search.js';
-import { rankFiles } from '../server/find.js';
+import { rankFiles, type FileRanking } from '../server/find.js';
 import { isVendorOrMinified } from '../indexer/vendor.js';
 import { embedderDisabled, embedderOff, embedTexts, ensureEmbedder, notifyEmbedder, repoCacheDir, waitForEmbedder } from '../../hooks/embed-client.mjs';
 import { TOKEN_CAPS } from '../../hooks/embed-recipe.mjs';
@@ -175,7 +175,7 @@ async function retrieveNotes(root: string, req: RetrieveRequest, query: string, 
   };
 }
 
-async function retrieveFiles(index: CodebaseIndex, root: string, req: RetrieveRequest, cacheDir: string): Promise<{ terms: string[]; files: RetrievedFile[]; state: RetrieveResult['state']['files'] }> {
+async function retrieveFiles(index: CodebaseIndex, root: string, req: RetrieveRequest, cacheDir: string): Promise<{ terms: string[]; files: RetrievedFile[]; state: RetrieveResult['state']['files']; ranking?: FileRanking }> {
   const max = req.maxFiles ?? 3;
   const shown = new Set(req.shownFiles ?? []);
   let terms: string;
@@ -193,17 +193,23 @@ async function retrieveFiles(index: CodebaseIndex, root: string, req: RetrieveRe
   [...fr.ranked].sort((a, b) => fr.score(b[0]) - fr.score(a[0]) || a[0].localeCompare(b[0])).forEach(([rel], i) => lexPos.set(rel, i + 1));
   const files = fr.ranked
     .map(([rel]) => rel)
-    .filter((rel) => { const f = index.files.get(rel)!; return (req.tests || !f.isTestFile) && !isVendorOrMinified(rel, f) && !shown.has(rel); })
+    // prompt mode hides .md: broad docs (CHANGELOG, CLAUDE.md) match any prose prompt's nouns and crowd out code
+    // (v-recall1 first prompts, gold file in top 3: real 9→14/40, Arches 10→11/14, coldstart onboarding unchanged)
+    .filter((rel) => { const f = index.files.get(rel)!; return (req.tests || !f.isTestFile) && !isVendorOrMinified(rel, f) && !shown.has(rel) && !(req.mode === 'prompt' && /\.md$/i.test(rel)); })
     .slice(0, max)
     .map((rel) => ({ path: rel, lexRank: lexPos.get(rel)!, lexScore: +fr.score(rel).toFixed(4) }));
   const why = fr.rerankW <= 0 ? 'identifier-query' : embedderDisabled() ? 'embedder-not-opted-in' : 'rerank-unavailable';
   return {
-    terms: fr.terms, files,
+    terms: fr.terms, files, ranking: fr,
     state: fr.rr
       ? { ranker: 'reranked', pool: fr.rr.pool, withVec: fr.rr.withVec, weight: fr.rerankW }
       : { ranker: 'lexical', reason: why },
   };
 }
+
+/** The file ranking behind a result's files, for callers that render find's blocks for them (prompt-time recall)
+ *  without a second scan. A side table, not a field: RetrieveResult is printed as JSON (`retrieve --json`). */
+export const rankingOf = new WeakMap<RetrieveResult, FileRanking>();
 
 /** Notes + files for one text. `index` = the loaded code index (null → no files, e.g. no cache yet). */
 export async function retrieve(root: string, index: CodebaseIndex | null, req: RetrieveRequest): Promise<RetrieveResult> {
@@ -220,11 +226,13 @@ export async function retrieve(root: string, index: CodebaseIndex | null, req: R
     ? retrieveFiles(index, root, req, cacheDir)
     : { terms: [] as string[], files: [] as RetrievedFile[], state: { ranker: 'none' as const, reason: 'no-index' } as RetrieveResult['state']['files'] });
   const [[n, msN], [f, msF]] = await Promise.all([notesP, filesP]);
-  return {
+  const res: RetrieveResult = {
     mode: req.mode,
     query: { notes: nq, fileTerms: f.terms },
     notes: n.notes, files: f.files,
     state: { notes: n.state, files: f.state },
     ms: { notes: msN, files: msF, total: Date.now() - t0 },
   };
+  if ('ranking' in f && f.ranking) rankingOf.set(res, f.ranking);
+  return res;
 }

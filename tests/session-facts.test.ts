@@ -130,6 +130,7 @@ describe('notes + recall', () => {
 
   // >= 2 key terms (nouns/ids) or the prompt counts as terse; 'gotcha about a' carries the BM25 match to note-a
   const Q = 'what is the gotcha about a in the body of the keeper module';
+  const NEW_TOPIC = [['watcher', 'debounce', 'race']];
   const after = (prompts: number, history: string[][] = [['gotcha', 'body', 'keeper', 'module']], hinted: string[] = []): RecallMemory => ({ prompts, history, hinted });
 
   it('orient (first prompt): shows the ranked notes, logs the decision with its facts, advances the memory', async () => {
@@ -153,39 +154,42 @@ describe('notes + recall', () => {
     expect(r.memory.prompts).toBe(3);
   });
 
-  it('same-topic follow-up: one hint line naming the notes, nothing marked seen, never hinted twice', async () => {
+  it('same-topic follow-up: silent (no hint line), the engine still runs', async () => {
     const r = await recall(root, null, { prompt: Q, host: 'codex', memory: after(1) });
-    expect(r.action).toBe('hint');
-    expect(r.noteIds).toEqual([]);
-    expect(r.hint).toContain('"About a"');
-    expect(r.hint).toContain('coldstart kb search');
-    expect(r.memory.hinted).toContain('note-a');
-    const again = await recall(root, null, { prompt: Q, host: 'codex', memory: r.memory });
-    expect(again.hintedIds).not.toContain('note-a');
+    expect(r).toMatchObject({ action: 'silent', noteIds: [], hint: '', filesBlock: '' });
+    expect(metrics()[0]).toMatchObject({ rule: 'follow-up:same-topic' });
   });
 
-  it('Cursor follow-up: a note read in the transcript is "already has" and not hinted, until a compaction resets it', async () => {
+  it('first prompt: the BM25 veto keeps only the note BM25 also ranks #1, files still ride', async () => {
+    const r = await recall(root, null, { prompt: Q, host: 'claude' });
+    expect(r.noteIds).toEqual(['note-a']); // 3 notes ranked; b and c are not BM25's #1 for the prompt
+    const [log] = metrics();
+    expect(log.candidates.map((c: any) => [c.id, c.picked])).toEqual([['note-a', true], ['note-b', false], ['note-c', false]]);
+  });
+
+  it('Cursor new-topic follow-up: a note read in the transcript is "already has" and not shown, until a compaction resets it', async () => {
     const tp = path.join(root, 'cursor-transcript.jsonl');
     fs.writeFileSync(tp, [
       JSON.stringify({ role: 'user', message: { content: [{ type: 'text', text: `<timestamp>Sunday, Nov 29, 2099, 10:00 PM (UTC+5:30)</timestamp>\n<user_query>\n${Q}\n</user_query>` }] } }),
       JSON.stringify({ role: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { path: path.join(root, '.coldstart/notebook/notes/note-a.md') } }, { type: 'text', text: 'Read it.' }] } }),
     ].join('\n'));
-    const before = await recall(root, null, { prompt: Q, host: 'cursor', transcriptPath: tp, memory: after(1) });
+    const before = await recall(root, null, { prompt: Q, host: 'cursor', transcriptPath: tp, memory: after(1, NEW_TOPIC) });
     const factsA = (r: typeof before) => (r.log.candidates as any[]).find((c) => c.id === 'note-a')?.facts;
     expect(factsA(before)).toMatchObject({ opened: 1, justComp: 0 });
-    expect(before.hintedIds).not.toContain('note-a');
+    expect(before.noteIds).not.toContain('note-a');
     // summarise leaves no marker in Cursor's transcript; the seen state's compaction time (recall-compact.mjs) does
     // 2099: the fixture notes are created NOW, so a past session would count them all as written this session
     const compactedAt = Date.parse('2099-11-29T16:35:00Z'); // 22:05 IST, after the read
     fs.rmSync(path.join(root, '.coldstart/notebook/.metrics/recall-log.jsonl'));
-    const after_ = await recall(root, null, { prompt: Q, host: 'cursor', transcriptPath: tp, compactedAt, memory: after(1) });
+    const after_ = await recall(root, null, { prompt: Q, host: 'cursor', transcriptPath: tp, compactedAt, memory: after(1, NEW_TOPIC) });
     expect(factsA(after_)).toMatchObject({ opened: 0, justComp: 1 });
-    expect(after_.hintedIds).toContain("note-a");
+    expect(after_.noteIds).toContain("note-a");
   });
 
-  it('new topic mid-session (few known key terms): shows, like orient', async () => {
-    const r = await recall(root, null, { prompt: Q, host: 'cursor', memory: after(4, [['watcher', 'debounce', 'race']]) });
+  it('new topic mid-session (few known key terms): shows notes only, no files, no veto', async () => {
+    const r = await recall(root, null, { prompt: Q, host: 'cursor', memory: after(4, NEW_TOPIC) });
     expect(r.action).toBe('show');
+    expect(r.filesBlock).toBe('');
     expect(metrics()[0]).toMatchObject({ rule: 'new-topic', host: 'cursor' });
     expect(metrics()[0].candidates[0].facts).toBeNull(); // no transcript parsed on Cursor / Codex
   });
@@ -202,22 +206,16 @@ describe('notes + recall', () => {
     expect(decide(ctx({ prompts: 0, terse: true }), [c('a')])).toMatchObject({ action: 'show', rule: 'orient' });
     expect(decide(ctx({ terse: true }), [c('a')])).toMatchObject({ action: 'silent', rule: 'terse-follow-up' });
     expect(decide(ctx({ overlap: 0.1 }), [c('a')])).toMatchObject({ action: 'show', rule: 'new-topic' });
-    expect(decide(ctx({}), [c('a'), c('b'), c('c')])).toMatchObject({ action: 'hint', ids: ['a', 'b'] });
+    expect(decide(ctx({}), [c('a'), c('b'), c('c')])).toMatchObject({ action: 'silent', rule: 'follow-up:same-topic' });
     const f = { shown: 0, opened: 0, written: 0, since: 1, justComp: 0, files: 0 };
-    // already in context: opened / written / a file note whose file was touched; a flow over touched files still hints
-    expect(decide(ctx({}), [c('a', 'file', { ...f, opened: 1 }), c('b', 'file', { ...f, files: 1 })])).toMatchObject({ action: 'silent' });
-    expect(decide(ctx({}), [c('fl', 'flow', { ...f, files: 1 })])).toMatchObject({ action: 'hint', ids: ['fl'] });
-    expect(decide(ctx({ hinted: ['a'] }), [c('a')])).toMatchObject({ action: 'silent', rule: 'follow-up:nothing-new' });
     // a show skips what the agent already has, and with nothing left it is silent (orient and new topic alike)
     const had = c('a', 'file', { ...f, opened: 1 });
     expect(decide(ctx({ overlap: 0.1 }), [had, c('b'), c('fl', 'flow', { ...f, files: 1 })])).toMatchObject({ action: 'show', ids: ['b', 'fl'] });
     expect(decide(ctx({ overlap: 0.1 }), [had])).toMatchObject({ action: 'silent', rule: 'new-topic:nothing-new' });
     expect(decide(ctx({ prompts: 0 }), [c('w', 'file', { ...f, written: 1 })])).toMatchObject({ action: 'silent', rule: 'orient:nothing-new' });
-    // a note hinted earlier can still be SHOWN when the topic changes
-    expect(decide(ctx({ overlap: 0.1, hinted: ['b'] }), [c('b')])).toMatchObject({ action: 'show', ids: ['b'] });
   });
 
-  it('promptContext / orientMoment: overlap is judged only with history and >= 3 key terms', () => {
+  it('promptContext / orientMoment: overlap is judged only with history and >= 3 key terms; files only on a first prompt', () => {
     expect(promptContext('fix the keeper rebuild race', undefined).prompts).toBe(0);
     expect(promptContext('yes', after(2)).terse).toBe(true);
     const same = promptContext('the keeper rebuild race in the index manager', { prompts: 1, history: [['keeper', 'race', 'index', 'manager']], hinted: [] });
@@ -225,7 +223,8 @@ describe('notes + recall', () => {
     expect(orientMoment(same)).toBe(false);
     const shift = promptContext('update the site pricing page footer', { prompts: 1, history: [['keeper', 'race', 'index', 'manager']], hinted: [] });
     expect(shift.overlap).toBe(0);
-    expect(orientMoment(shift)).toBe(true);
+    expect(orientMoment(shift)).toBe(false); // a new topic shows notes, but files (and the index) are first-prompt only
+    expect(orientMoment(promptContext('update the site pricing page footer', undefined))).toBe(true);
   });
 
   it('files are wanted only with the embedder installed, never for a slash command', () => {
