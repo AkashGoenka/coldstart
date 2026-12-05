@@ -834,8 +834,19 @@ export function compactWired(rt: string): string {
 export function compactSummary(line: string): string {
   return line.replace(/^(\s*Summary: )(.*?)((?: \[[^\]]*\])?(?: · full note: .*)?)$/, (_m, h: string, body: string, tail: string) => {
     const first = body.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? body;
-    return h + (first.length > COMPACT_SUMMARY_CHARS ? first.slice(0, COMPACT_SUMMARY_CHARS).replace(/\s+\S*$/, '') + ' …' : first) + tail;
+    return h + (first.length > COMPACT_SUMMARY_CHARS ? cutOnWord(first.slice(0, COMPACT_SUMMARY_CHARS)) + ' …' : first) + tail;
   });
+}
+
+/** Drop the trailing partial word and the whitespace before it; no whitespace at all → unchanged.
+ *  A loop, not `/\s+\S*$/` — that regex is quadratic on whitespace runs (tests/regex-safety). */
+function cutOnWord(s: string): string {
+  const ws = (c: string) => /\s/.test(c);
+  let i = s.length;
+  while (i > 0 && !ws(s[i - 1])) i--;
+  if (i === 0) return s;
+  while (i > 0 && ws(s[i - 1])) i--;
+  return s.slice(0, i);
 }
 
 /** Preview: the first snippet only (its header + at most COMPACT_PREVIEW_LINES body lines); [] when it has no body. */
