@@ -146,6 +146,11 @@ process.on("unhandledRejection", (e) => { log(`unhandled ${e?.stack || e}`); pro
       log(`FAST-EXIT no-new-files session=${sid} agent=${aid} event=${input.hook_event_name || "?"}`);
       process.exit(0);
     }
+    // Subagent: its evidence is recorded above, but it is never asked for notes (2026-12-05; see kb-elicit.mjs).
+    if (isSubagent) {
+      log(`SKIP subagent-no-capture session=${sid} agent=${aid} files=${fresh.length}`);
+      process.exit(0);
+    }
 
     const entries = worklistEntries(CLI, root, fresh, state.files, log);
     const payload = buildCapturePayload({

@@ -45,9 +45,9 @@ one Read away. You meet it in three places:
 - **`Summary:` lines on `find` results** — a past agent's verified overview of THAT file. `[fresh]`
   = the file is byte-identical to when the summary was verified, so rely on it without re-reading.
   For per-symbol detail and the flows through the file, open the note at its `full note:` path.
-- **Auto-surfaced notes at the start of a turn** — notes whose names/files match your prompt, shown
-  as title + gist + `→ open:` path. One matches → open its note file BEFORE searching the code.
-  Your prompt's words are already searched; do not re-search them. Nothing surfaced → go to `find`.
+- **Orientation at the start of a session** (and when you change topic) — notes and files coldstart
+  ranked for your prompt by meaning. A starting point, not the answer: open a note if it fits, then run
+  the `find` tool with the exact names you now know (test files are not included) before reaching for grep.
 - **the `kb_search` tool** — ASK it a question in one sentence: what you want to know, in plain
   words, plus the names you already know ("how does the keeper decide between patching and
   rebuilding the index"). It returns the matching notes (title + freshness + note path + preview;

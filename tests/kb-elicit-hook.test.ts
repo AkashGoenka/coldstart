@@ -329,8 +329,12 @@ describe('kb-elicit v5 trigger', () => {
   });
 });
 
-describe('kb-elicit SubagentStop (one-shot, still blocking)', () => {
-  it('block-fires on the sub\'s own reads with the restate-deliverable tail', () => {
+// Since 2026-12-05 a subagent is never asked for notes: its task comes from the parent, and in the JMRI seed run none
+// of the 15/16 subagents that got the prompt wrote a note. Its evidence is still recorded in its own marker.
+const subMarker = (aid: string) => JSON.parse(fs.readFileSync(path.join(os.tmpdir(), `coldstart-kb-${sid}-${aid}.json`), 'utf8'));
+
+describe('kb-elicit SubagentStop (records evidence, never asks for notes)', () => {
+  it('stays silent but records the sub\'s own reads from its own transcript', () => {
     seed(['src/zebra_loader.py']);
     const aid = 'agent42';
     const subDir = path.join(transcript.replace(/\.jsonl$/, ''), 'subagents');
@@ -339,16 +343,13 @@ describe('kb-elicit SubagentStop (one-shot, still blocking)', () => {
     fs.writeFileSync(transcript, ''); // parent transcript exists but is empty
     const out = stop(turn([{ name: 'Read', input: { file_path: path.join(root, 'src/zebra_loader.py') } }]),
       { event: 'SubagentStop', aid, transcriptPath: subTranscript });
-    const res = JSON.parse(out);
-    expect(res.decision).toBe('block');
-    expect(res.reason).toContain('src/zebra_loader.py');
-    expect(res.reason).toContain('spawned as a subagent');
-    // second SubagentStop with nothing new → silent
+    expect(out.trim()).toBe('');
+    expect(Object.keys(subMarker(aid).files)).toEqual(['src/zebra_loader.py']);
     const out2 = stop([], { event: 'SubagentStop', aid, transcriptPath: subTranscript });
     expect(out2.trim()).toBe('');
   });
 
-  it('block-fires on the sub\'s reads even when transcript is at nested path (workflows/...)', () => {
+  it('finds the sub\'s transcript at the nested path (workflows/...) and records its reads, silently', () => {
     seed(['src/nested_agent_work.py']);
     const aid = 'agent_nested_123';
     const nestedSubDir = path.join(transcript.replace(/\.jsonl$/, ''), 'subagents', 'workflows', 'wf_test');
@@ -370,10 +371,8 @@ describe('kb-elicit SubagentStop (one-shot, still blocking)', () => {
     });
     const out = execFileSync('node', [HOOK], { input: payload, encoding: 'utf8', timeout: 30000 });
 
-    const res = JSON.parse(out);
-    expect(res.decision).toBe('block');
-    expect(res.reason).toContain('src/nested_agent_work.py');
-    expect(res.reason).toContain('spawned as a subagent');
+    expect(out.trim()).toBe('');
+    expect(Object.keys(subMarker(aid).files)).toEqual(['src/nested_agent_work.py']);
   });
 
   it('silently skip a SubagentStop from a compaction agent (acompact-*)', () => {

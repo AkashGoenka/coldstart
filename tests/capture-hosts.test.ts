@@ -187,7 +187,7 @@ describe('cursor-kb-elicit v5 trigger', () => {
     expect(fs.existsSync(path.join(os.tmpdir(), `coldstart-kb-${sid}-main.json`))).toBe(false);
   });
 
-  it('subagentStop block-fires via followup_message with the restate-deliverable tail', () => {
+  it('subagentStop never asks the subagent for notes, but records its reads (2026-12-05)', () => {
     seed(['src/zebra.py']);
     const transcript = path.join(root, 'conv.jsonl');
     fs.writeFileSync(transcript, '');
@@ -195,9 +195,9 @@ describe('cursor-kb-elicit v5 trigger', () => {
     fs.writeFileSync(own, '');
     const out = cursorStop(transcript, cursorTurn([{ name: 'Read', input: { path: path.join(root, 'src/zebra.py') } }]),
       { event: 'subagentStop', aid: 'sub7', ownTranscript: own });
-    const res = JSON.parse(out);
-    expect(res.followup_message).toContain('src/zebra.py');
-    expect(res.followup_message).toContain('spawned as a subagent');
+    expect(out.trim()).toBe('');
+    const marker = JSON.parse(fs.readFileSync(path.join(os.tmpdir(), `coldstart-kb-${sid}-sub7.json`), 'utf8'));
+    expect(Object.keys(marker.files)).toEqual(['src/zebra.py']);
   });
 });
 

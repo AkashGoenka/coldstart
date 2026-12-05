@@ -90,7 +90,7 @@ export async function runRecallCli(buildIndex: BuildFn): Promise<number> {
   if (!req?.prompt) { process.stdout.write('{}\n'); return 0; }
   const root = resolve(String(req.root ?? '.'));
   let index = null;
-  // files ride only on a 'show' (orient / new topic): a follow-up never pays for the index load
+  // files ride only on a first prompt (orientMoment): a follow-up never pays for the index load
   if (wantsFiles(req.prompt) && orientMoment(promptContext(req.prompt, req.memory))) {
     const load = (async () => { await ensureKeeper(root); return getIndex(root, undefined, buildIndex, 'find'); })().catch(() => null);
     index = await Promise.race([load, new Promise<null>((res) => setTimeout(() => res(null), INDEX_DEADLINE_MS).unref?.())]);

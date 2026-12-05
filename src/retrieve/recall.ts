@@ -24,11 +24,12 @@
  * path, and then every unseen note is hint-eligible.
  */
 import { phrasesFor, readSurface, type Surface } from '../../hooks/surface.mjs';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CodebaseIndex } from '../types.js';
 import { isVendorOrMinified } from '../indexer/vendor.js';
-import { retrieve, prevExchange, type RetrieveResult, type RetrievedNote } from './index.js';
+import { retrieve, prevExchange, rankingOf, type RetrieveResult } from './index.js';
+import { buildRichPage } from '../server/find.js';
 import { kbSearch, renderCompactPage } from '../kb/search.js';
 import { notebookExists, logMetric } from '../kb/store.js';
 import { loadKbNotesIndex } from '../kb/notes-index.js';
@@ -107,14 +108,14 @@ export interface RecallResult {
 
 export const RECALL_MAX_NOTES = 3;
 export const RECALL_MAX_FILES = 3;
-export const HINT_MAX = 2;
 export const HISTORY = 3;
 /** Below this share of known key terms a follow-up counts as a NEW TOPIC. A first guess, not measured: the log
  *  carries `overlap` so it can be tuned on real sessions. */
 export const NEW_TOPIC_OVERLAP = 0.25;
 /** A prompt needs this many key terms before "new topic" is judged at all. */
 export const NEW_TOPIC_MIN_TERMS = 3;
-const MAX_FILES_BLOCK = 1500;
+/** Safety ceiling for the compact find blocks (JMRI 25 prompts 2026-12-05: mean 2.7 KB, max 3.5 KB; never hit). */
+const MAX_FILES_BLOCK = 6000;
 
 const termsOf = (text: string): { terms: string[]; terse: boolean } => {
   const r = reducePrompt(text);
@@ -130,9 +131,10 @@ export function promptContext(prompt: string, memory?: RecallMemory): PromptCont
   return { prompts: m.prompts, terse, overlap: overlap === null ? null : +overlap.toFixed(3), hinted: m.hinted, terms };
 }
 
-/** Would this prompt SHOW (so files are worth loading the index for)? */
-export const orientMoment = (c: PromptContext): boolean =>
-  c.prompts === 0 || (!c.terse && c.overlap !== null && c.overlap < NEW_TOPIC_OVERLAP);
+/** Does this prompt carry files (so the index is worth loading)? Only a session's first prompt: on a follow-up the
+ *  prompt is terse context for a conversation and find rarely holds the right file (v-prompt1 2026-12-04: new-topic
+ *  follow-ups that needed help, gold file in find's 3 = 1/9; first prompts 16/20). */
+export const orientMoment = (c: PromptContext): boolean => c.prompts === 0;
 
 /** Already in the agent's context, so a hint would add nothing. */
 function alreadyHas(c: RecallCandidate): boolean {
@@ -153,10 +155,9 @@ export function decide(c: PromptContext, candidates: RecallCandidate[]): RecallD
   if (c.prompts === 0) return show('orient');
   if (c.terse) return { action: 'silent', ids: [], rule: 'terse-follow-up' };
   if (c.overlap !== null && c.overlap < NEW_TOPIC_OVERLAP) return show('new-topic');
-  const hinted = new Set(c.hinted);
-  const fresh = candidates.filter((x) => !hinted.has(x.id) && !alreadyHas(x)).slice(0, HINT_MAX);
-  if (!fresh.length) return { action: 'silent', ids: [], rule: 'follow-up:nothing-new' };
-  return { action: 'hint', ids: fresh.map((x) => x.id), rule: 'follow-up:hint' };
+  // same-topic follow-up: silent. The one-line hint it used to get was never needed (v-prompt1 2026-12-04, real
+  // session facts: 0 of 13 hinted follow-ups needed help; new-topic shows: 9 of 14).
+  return { action: 'silent', ids: [], rule: 'follow-up:same-topic' };
 }
 
 /** `surface`: how this repo's agent reaches coldstart (`init` records it, hooks/surface.mjs) — CLI command or MCP tool. */
@@ -168,41 +169,46 @@ export function renderHint(titles: string[], surface: Surface = 'cli'): string {
 
 const tick = (s: string) => `\`${s}\``;
 
-/** Words of a text: identifiers split (camelCase, snake, path), lowercased, plural-folded. */
-function wordSet(s: string): Set<string> {
-  const fold = (w: string) => (w.length > 4 ? w.replace(/ies$/, 'y').replace(/(sses|shes|ches|xes)$/, (m) => m.slice(0, -2)).replace(/([^s])s$/, '$1') : w);
-  return new Set(s.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1).map(fold));
+/** The first-prompt VETO: the one note hook-mode BM25 ranks #1 for the full prompt. A ranked note is shown only when
+ *  it is that note: two independent rankers agreeing is the strongest wrong-note filter measured (v-recall1 real:
+ *  wrong notes 202 → 6; v-prompt1: notes on need-none prompts 105 → 9). Its cost, right notes BM25 misses, is mostly
+ *  paid back by appendAnchors (their files still ride). null = BM25 has no note for these words. */
+export async function bm25Top(root: string, prompt: string): Promise<string | null> {
+  const r = await kbSearch(root, prompt, { strongOnly: true, noMarginGate: true, noMissLog: true, maxResults: 1 });
+  return r.hits[0]?.note.id ?? null;
 }
 
-/** Ids of the notes whose rendered text shares at least one word with the prompt's find terms. Unreadable note → kept. */
-export function sharesAWord(root: string, prompt: string, notes: RetrievedNote[]): Set<string> {
-  const q = wordSet(reducePrompt(prompt).terms.join(' '));
-  return new Set(notes.filter((n) => {
-    let text: string;
-    try { text = readFileSync(join(root, n.path), 'utf8'); } catch { return true; }
-    const w = wordSet(text);
-    for (const t of q) if (w.has(t)) return true;
-    return false;
-  }).map((n) => n.id));
+/** find's files untouched, then the first eligible anchor (indexed, non-test, non-vendor, non-.md, not already listed)
+ *  of EACH ranked note in rank order, shown or not: the note text can be gated while its file still rides along. */
+export function appendAnchors(r: RetrieveResult, index: CodebaseIndex): RetrieveResult {
+  const seen = new Set(r.files.map((f) => f.path)), extra: RetrieveResult['files'] = [];
+  for (const n of r.notes) {
+    const p = n.anchors.find((a) => {
+      const f = index.files.get(a);
+      return !!f && !seen.has(a) && !f.isTestFile && !isVendorOrMinified(a, f) && !/\.md$/i.test(a);
+    });
+    if (p) { seen.add(p); extra.push({ path: p, lexRank: 0, lexScore: 0 }); } // lexRank 0 = came from a note, not find
+  }
+  return extra.length ? { ...r, files: [...r.files, ...extra] } : r;
 }
 
-/** The shown notes' anchor files placed right after find's #1 (deduped, indexed, non-test, non-vendor, non-.md). */
-export function promoteAnchors(r: RetrieveResult, index: CodebaseIndex, noteIds: string[], max: number): RetrieveResult {
-  const byId = new Map(r.notes.map((n) => [n.id, n]));
-  const anchors = noteIds.flatMap((id) => byId.get(id)?.anchors ?? []).filter((p) => {
-    const f = index.files.get(p);
-    return !!f && !f.isTestFile && !isVendorOrMinified(p, f) && !/\.md$/i.test(p);
-  });
-  if (!anchors.length) return r;
-  const seen = new Set<string>(), files: RetrieveResult['files'] = [];
-  const push = (f: RetrieveResult['files'][number]) => { if (!seen.has(f.path) && files.length < max) { seen.add(f.path); files.push(f); } };
-  r.files.slice(0, 1).forEach(push);
-  for (const p of anchors) push({ path: p, lexRank: 0, lexScore: 0 }); // lexRank 0 = came from a note, not find
-  r.files.slice(1).forEach(push);
-  return { ...r, files };
+/** Files as find's own top-file blocks (▸ [covered/total], Role, Read, Wired, Summary or preview), so the agent sees
+ *  WHY each file is listed without re-running find. `ranked` = the retrieve result that ranked them (its ranking is
+ *  reused, no second scan); a file that query never matched (a note's anchor) gets a bare line saying so. */
+async function filesBlock(r: RetrieveResult, ranked: RetrieveResult, index: CodebaseIndex, root: string): Promise<string> {
+  if (!r.files.length) return '';
+  const fr = rankingOf.get(ranked);
+  if (!fr) return filesBlockLines(r, index); // no ranking to reuse → the one-line list
+  const paths = r.files.map((f) => f.path);
+  const blocks = await buildRichPage(index, root, '', false, false, { ranking: fr, blocksFor: paths });
+  const shown = new Set(blocks.split('\n').filter((l) => l.startsWith('▸ ')).map((l) => l.slice(2).split(/\s+/)[0]));
+  const extra = paths.filter((p) => !shown.has(p)).map((p) => `▸ ${p}   (anchor of a related note; none of the prompt's terms appear in it)`);
+  let block = `Files:\n\n` + [blocks, ...extra].filter(Boolean).join('\n\n');
+  if (block.length > MAX_FILES_BLOCK) block = block.slice(0, MAX_FILES_BLOCK) + '…';
+  return block;
 }
 
-function filesBlock(r: RetrieveResult, index: CodebaseIndex, surface: Surface): string {
+function filesBlockLines(r: RetrieveResult, index: CodebaseIndex): string {
   if (!r.files.length) return '';
   const terms = new Set(r.query.fileTerms.map((t) => t.toLowerCase()));
   const lines = r.files.map((f) => {
@@ -211,10 +217,8 @@ function filesBlock(r: RetrieveResult, index: CodebaseIndex, surface: Surface): 
     const why = [defines.length ? `defines ${defines.map(tick).join(', ')}` : '', inPath.length ? `named for ${inPath.map(tick).join(', ')}` : ''].filter(Boolean).join('; ');
     return `- ${f.path.slice(0, 200)}${why ? ` — ${why.slice(0, 200)}` : ''}`;
   });
-  let block =
-    `Files that may be relevant to this request (coldstart ranked them for the prompt, by meaning — ` +
-    `a starting point, not an answer; ignore them if the request isn't about code):\n` + lines.join('\n') +
-    `\n${phrasesFor(surface).gs('<file>')} shows a file's shape and who uses it.`;
+  // the framing over notes + files is added by the hook (hooks/recall-run.mjs recallBlock), one statement for both
+  let block = `Files:\n` + lines.join('\n');
   if (block.length > MAX_FILES_BLOCK) block = block.slice(0, MAX_FILES_BLOCK) + '…';
   return block;
 }
@@ -265,11 +269,11 @@ export async function recall(root: string, index: CodebaseIndex | null, req: Rec
     id: n.id, title: n.title, type: n.type, rank: i + 1, score: n.score, ...(n.raw !== undefined ? { raw: n.raw } : {}), source: n.source,
     facts: tx ? sessionFacts(tx, { id: n.id, file: n.id, anchors: n.anchors }, root, nowTs) : null,
   }));
-  // First prompt: drop a note that shares no word with the prompt's terms (v-recall1: removes ~10% of wrong notes,
-  // lost 1 right note of 85). Files still ride on a first prompt when every note is dropped (see `fb` below).
+  // First prompt: the BM25 veto (bm25Top). Follow-ups are not vetoed: there the new-topic rule is the yes/no, and the
+  // veto cut its right shows 9 → 1 (v-prompt1 follow-ups with real session facts).
   const firstPrompt = pc.prompts === 0;
-  const kept = firstPrompt && r ? sharesAWord(root, text, r.notes) : null;
-  const d = decide(pc, kept ? candidates.filter((c) => kept.has(c.id)) : candidates);
+  const agreed = firstPrompt && r?.notes.length ? await bm25Top(root, text) : undefined;
+  const d = decide(pc, agreed === undefined ? candidates : candidates.filter((c) => c.id === agreed));
 
   let notesPage = '', noteIds: string[] = [], hint = '', hintedIds: string[] = [];
   if (d.action === 'show' && d.ids.length) {
@@ -280,12 +284,12 @@ export async function recall(root: string, index: CodebaseIndex | null, req: Rec
     hintedIds = d.ids;
     hint = renderHint(d.ids.map((id) => byId.get(id)!.title), readSurface(root));
   }
-  // files ride on 'show' (orient / new topic) and on EVERY first prompt (even when no note survives: young notebooks,
-  // no notebook); a follow-up's files are the agent's to ask for. On a first prompt the shown notes' anchor files go
-  // right AFTER find's #1, never above it (v-recall1: above find broke find's right answer far more often when the
-  // right file had no note yet).
-  const rf = r && index && firstPrompt && noteIds.length ? promoteAnchors(r, index, noteIds, req.maxFiles ?? RECALL_MAX_FILES) : r;
-  const fb = (d.action === 'show' || firstPrompt) && index && rf ? filesBlock(rf, index, readSurface(root)) : '';
+  // files ride on EVERY first prompt (even when no note survives: young notebooks, no notebook) and never on a
+  // follow-up (see orientMoment). Each ranked note's first anchor is APPENDED after find's files, whether or not the
+  // veto let the note through (v-recall1 2026-12-03: gold file shown, find 3 → +anchors: real 14→27/40, onboard
+  // 11→17/20, arches 11→14/14; never displaces find, unlike inserting after #1).
+  const rf = r && index && firstPrompt ? appendAnchors(r, index) : r;
+  const fb = firstPrompt && index && rf && r ? await filesBlock(rf, r, index, root) : '';
   const files = fb && rf ? rf.files.map((f) => f.path) : [];
 
   const memory: RecallMemory = {

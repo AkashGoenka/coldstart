@@ -415,18 +415,15 @@ if (process.argv.includes("--manual")) {
       delta.set(rel, r);
     }
 
-    // --- Subagent path: one-shot, no trigger. Offer once, block-deliver. ------
+    // --- Subagent path: record its evidence, never ask it for notes (2026-12-05). -----
+    // The marker still gets the subagent's files (the flow gate unions every agent's marker); the capture
+    // prompt is NOT delivered: the subagent already has its task from its parent, and in the 2026-11-30 JMRI seed run 15/16 subagents got this prompt and none wrote a note. The main agent's own capture covers the task.
     if (isSubagent) {
       const offered = new Set(Object.keys(state.files));
       const fresh = [...delta.keys()].filter((rel) => !offered.has(rel));
       for (const rel of fresh) state.files[rel] = { ...delta.get(rel), captured: true };
       writeFileSync(marker, JSON.stringify(state));
-      if (!fresh.length) { log(`FAST-EXIT subagent no-new-files session=${sid} agent=${aid}`); process.exit(0); }
-      const entries = worklistEntries(CLI, root, fresh, Object.fromEntries(fresh.map((rel) => [rel, delta.get(rel)])), log);
-      const payload = buildCapturePayload({ root, cli: CLI, sid, aid, entries, envelope: "subagent" });
-      logCaptureEvent(root, { event: "fire", reason: "subagent", session: sid, agent: aid, files: fresh.length });
-      log(`FIRE subagent session=${sid} agent=${aid} files=${fresh.length}`);
-      process.stdout.write(JSON.stringify({ decision: "block", reason: payload }));
+      log(`SKIP subagent-no-capture session=${sid} agent=${aid} files=${fresh.length}`);
       process.exit(0);
     }
 
