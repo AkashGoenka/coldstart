@@ -52,12 +52,15 @@ beforeEach(() => {
   git(root, 'add', '.');
   git(root, 'commit', '-qm', 'init');
 });
-afterEach(() => {
+afterEach(async () => {
   manager?.stopWatching();
   manager = null;
-  // Windows: a git child the keeper started (co-change `git log`, the HEAD diff) can still hold the dir → EBUSY.
-  fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
-  fs.rmSync(cacheDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  // Windows: a closed fs.watch releases its directory handle on a LATER event-loop turn, and a git child the keeper
+  // started may still hold the dir → EBUSY. rmSync's retries block the loop, so the handle never frees; yield, then
+  // retry asynchronously.
+  await new Promise((r) => setTimeout(r, 100));
+  await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  await fs.promises.rm(cacheDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
 });
 
 describe('keeper follows git HEAD', () => {
