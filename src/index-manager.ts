@@ -1,7 +1,7 @@
 import { watch } from 'node:fs';
 import { existsSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
-import { join, dirname, basename } from 'node:path';
+import { join, dirname, basename, extname } from 'node:path';
 import type { CodebaseIndex } from './types.js';
 import { startWatcher } from './watcher.js';
 import { renderIds, notebookExists, notebookDir } from './kb/store.js';
@@ -9,10 +9,12 @@ import { buildKbNotesIndex, saveKbNotesIndex, type KbNotesIndex } from './kb/not
 import { kbView } from './kb/view.js';
 import { VIEW_TEMPLATE } from './kb/view-template.js';
 import { patchIndex } from './indexer/patch.js';
-import { getGitHead } from './indexer/git.js';
+import { getGitHead, getGitChangedFiles } from './indexer/git.js';
+import { watchGitHead } from './git-head-watch.js';
+import { EXTENSION_TO_LANGUAGE, isUnderExcludedDir } from './constants.js';
 import { deriveCoChange, saveCoChange } from './indexer/cochange.js';
 import { lintIndexInvariants } from './indexer/invariants.js';
-import { saveCachedIndex, getCacheDir } from './cache/disk-cache.js';
+import { saveCachedIndex, getCacheDir, updateCachedGitHead } from './cache/disk-cache.js';
 import { notifySketchesSaved } from './embedder/notify.js';
 import { updateKeeperState, appendRepairLog } from './keeper-state.js';
 import { patchThreshold } from './constants.js';
@@ -47,6 +49,7 @@ export class IndexManager {
   private rebuilding = false;
   private stopWatcherFn: (() => void) | null = null;
   private stopCacheWatcherFn: (() => void) | null = null;
+  private stopHeadWatcherFn: (() => void) | null = null;
   private pendingCacheSave: ReturnType<typeof setTimeout> | null = null;
 
   /**
@@ -82,6 +85,11 @@ export class IndexManager {
     // Fix #2: Watch cache directory for manual deletes
     this.stopCacheWatcherFn = this.startCacheWatcher();
 
+    // A commit changes no working-tree file, so the watcher above never sees
+    // it; without this the cache keeps the old head and every reader pays the
+    // 12 s HEAD-drift wait until the next source edit.
+    this.stopHeadWatcherFn = watchGitHead(this.activeIndex.rootDir, () => { void this.onGitHeadMoved(); });
+
     // Seed the KB notes index so kb readers (which never load the code index)
     // have lane-2 inventories + absence stamps from the first query on.
     void this.refreshKbNotesIndex();
@@ -97,6 +105,8 @@ export class IndexManager {
     this.stopWatcherFn = null;
     this.stopCacheWatcherFn?.();
     this.stopCacheWatcherFn = null;
+    this.stopHeadWatcherFn?.();
+    this.stopHeadWatcherFn = null;
     if (this.pendingCacheSave) clearTimeout(this.pendingCacheSave);
     if (this.rebuildRetryTimer) clearTimeout(this.rebuildRetryTimer);
   }
@@ -300,6 +310,69 @@ export class IndexManager {
       this.log(`[coldstart] ${batch.size} files changed (> ${threshold}) — triggering full rebuild`);
       await this.triggerRebuild();
     }
+  }
+
+  /**
+   * git HEAD moved (src/git-head-watch.ts). Bring the cached head up to date
+   * so readers stop waiting on HEAD drift:
+   *   - a save is pending / running, or a rebuild is → nothing to do, the save
+   *     stamps the live head (scheduleCacheSave);
+   *   - the files that differ between the two commits all still match their
+   *     index fingerprints (a plain commit of already-patched edits, a
+   *     notebook-only commit) → write ONLY the new head into meta.json;
+   *   - some differ (checkout / pull / reset rewrote files) → patch them the
+   *     normal way; the save after the patch stamps the head. Stamping the
+   *     head first would tell readers an old-content index is current.
+   *   - git can't diff the old head (gc'd, rebased away) → fall back to a
+   *     save, which re-reads HEAD; the fs watcher covers the content.
+   */
+  private headCheck: Promise<void> = Promise.resolve();
+  private onGitHeadMoved(): Promise<void> {
+    this.headCheck = this.headCheck.then(() => this.checkGitHead()).catch((err) => {
+      this.log(`[coldstart] HEAD check failed: ${err}`);
+    });
+    return this.headCheck;
+  }
+
+  private async checkGitHead(): Promise<void> {
+    const root = this.activeIndex.rootDir;
+    const head = await getGitHead(root);
+    const old = this.activeIndex.gitHead;
+    if (!head || head === old) return;
+    if (this.rebuilding || this.pendingCacheSave !== null || this.savingCache) return;
+
+    const changed = old ? await getGitChangedFiles(root, old) : null;
+    if (changed === null) {
+      this.log(`[coldstart] git HEAD moved to ${head.slice(0, 8)} (old head not diffable) — re-saving`);
+      this.scheduleCacheSave();
+      return;
+    }
+    const drifted = new Set<string>();
+    for (const rel of changed) {
+      if (!EXTENSION_TO_LANGUAGE[extname(rel).toLowerCase()] || isUnderExcludedDir(rel)) continue;
+      const abs = join(root, rel);
+      const f = this.activeIndex.files.get(rel); // file id = repo-relative, forward slashes (git prints the same)
+      // Only INDEXED files decide. An unindexed path in the diff was either
+      // skipped by the walker on purpose (user --exclude, size, vendor) — the
+      // patch knows none of those rules — or is new from a checkout, which the
+      // fs watcher delivers itself.
+      if (!f) continue;
+      try {
+        const st = await stat(abs);
+        if (f.mtimeMs !== st.mtimeMs || f.sizeBytes !== st.size) drifted.add(abs);
+      } catch {
+        drifted.add(abs); // indexed but gone → patch plans the delete
+      }
+    }
+    if (drifted.size > 0) {
+      this.log(`[coldstart] git HEAD moved to ${head.slice(0, 8)} — ${drifted.size} file(s) differ from the index, patching`);
+      await this.handleBatch(drifted);
+      return;
+    }
+    this.activeIndex.gitHead = head;
+    if (!this.noCache) await updateCachedGitHead(root, head, this.cacheDir);
+    this.log(`[coldstart] git HEAD moved to ${head.slice(0, 8)} — index already current, head stamped`);
+    void this.refreshCoChange(head);
   }
 
   /** Best-effort observability writers (skipped under --no-cache). Stamps are
