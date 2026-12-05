@@ -12,7 +12,6 @@ import { execFileSync } from 'node:child_process';
 import { buildIndex } from '../src/index.js';
 import { IndexManager } from '../src/index-manager.js';
 import { saveCachedIndex, getCacheDir } from '../src/cache/disk-cache.js';
-import { patchIndex } from '../src/indexer/patch.js';
 import { watchGitHead } from '../src/git-head-watch.js';
 
 let root: string;
@@ -56,8 +55,9 @@ beforeEach(() => {
 afterEach(() => {
   manager?.stopWatching();
   manager = null;
-  fs.rmSync(root, { recursive: true, force: true });
-  fs.rmSync(cacheDir, { recursive: true, force: true });
+  // Windows: a git child the keeper started (co-change `git log`, the HEAD diff) can still hold the dir → EBUSY.
+  fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  fs.rmSync(cacheDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
 });
 
 describe('keeper follows git HEAD', () => {
@@ -75,10 +75,10 @@ describe('keeper follows git HEAD', () => {
   });
 
   it('committing edits the keeper already patched stamps the head without a re-patch', async () => {
-    manager = await startKeeper();
-    const index = manager.getContext().index;
+    // The edit is in the index before the keeper watches — the state long after the watcher patched and saved it.
+    // (Editing while it watches races the watcher's own 5 s save against the HEAD event, and either may stamp.)
     write('src/a.ts', 'export const a = 2;\n');
-    await patchIndex(index, new Set([path.join(root, 'src/a.ts')]), root); // what the watcher did after the edit
+    manager = await startKeeper();
     git(root, 'commit', '-qam', 'edit a');
     const after = head();
     expect(await waitFor(() => metaHead() === after, 3000)).toBe(true);
