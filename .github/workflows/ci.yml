@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     name: test (${{ matrix.os }})
 
     steps:
@@ -51,6 +51,16 @@ jobs:
         env:
           COLDSTART_MODEL_DIR: ${{ runner.temp }}/coldstart-models
         run: node scripts/embedder-native-smoke.mjs
+
+      # The find ranker is Rust (crates/find, napi-rs). Build it for this runner so the tests load the real binary,
+      # including tests/native-rank.test.ts, which pins it to the TypeScript ranker it replaced.
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/find
+
+      - name: Build native find ranker
+        run: npm run build:native
 
       # `npm run build` (tsc --noEmit false) both type-checks AND emits dist/,
       # which some tests need at runtime (e.g. the kb recall hook spawns

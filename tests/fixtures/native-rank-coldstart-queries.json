@@ -1,0 +1,282 @@
+[
+ {
+  "id": "f4188",
+  "query": "call edge resolve callers unresolved"
+ },
+ {
+  "id": "f4208",
+  "query": "keeper lockfile watchOwnBinary"
+ },
+ {
+  "id": "f4659",
+  "query": "memory spike streaming walk index build low memory old hardware"
+ },
+ {
+  "id": "f4985",
+  "query": "renames sidecar kb-notes RenameMap build"
+ },
+ {
+  "id": "f4818",
+  "query": "coinId"
+ },
+ {
+  "id": "f4604",
+  "query": "CLAUDE_SESSION_ID SESSION_ID"
+ },
+ {
+  "id": "f5665",
+  "query": "buildCapturePayload"
+ },
+ {
+  "id": "f5427",
+  "query": "run repo, live See run"
+ },
+ {
+  "id": "f5667",
+  "query": "salient stable name/role SEARCH KEYS word stable symptom words Aliases stable symptom"
+ },
+ {
+  "id": "f3732",
+  "query": "sameNode"
+ },
+ {
+  "id": "f3772",
+  "query": "wasm: pkg: vendored:"
+ },
+ {
+  "id": "f5531",
+  "query": "<section class=how-sec <section class=how-close <section class=how-close"
+ },
+ {
+  "id": "f5610",
+  "query": "COLDSTART_HOME"
+ },
+ {
+  "id": "f6714",
+  "query": "export function isVendorOrMinified export function loadAll export function stampAnchors export function anchorsAllMissing"
+ },
+ {
+  "id": "f4640",
+  "query": "coldstart-kb- sid coldstart-cursor-kb- coldstart-codex-kb- coldstart-kb-`"
+ },
+ {
+  "id": "f6524",
+  "query": "loadEmbedder @huggingface/tokenizers onnxruntime-node embed-worker InferenceSession"
+ },
+ {
+  "id": "f3912",
+  "query": "checklist kill flow"
+ },
+ {
+  "id": "f4886",
+  "query": "c-cmd c-flag c-frost c-ember c-dim c-file c-hit c-prompt class=kicker\\"
+ },
+ {
+  "id": "f4634",
+  "query": "declare module"
+ },
+ {
+  "id": "f3729",
+  "query": "stampAnchors isStale flagged stale freshness kb-notes"
+ },
+ {
+  "id": "f4233",
+  "query": "strongOnly strongTerms haystacksFor injection gate notebook IDF"
+ },
+ {
+  "id": "f4259",
+  "query": "resolveTermToSymbolFiles notesIndex symbol inventory"
+ },
+ {
+  "id": "f4439",
+  "query": "resolveTermToSymbolFiles resolveTermToAnchors notes-index sidecar"
+ },
+ {
+  "id": "f4440",
+  "query": "file-no-symbols repair symbols sidecar kb-notes"
+ },
+ {
+  "id": "f4444",
+  "query": "buildKbNotesIndex"
+ },
+ {
+  "id": "f4454",
+  "query": "stop hook firing"
+ },
+ {
+  "id": "f4958",
+  "query": "resolve imports cross-file call edge binding edge re-export symbol edges graph build"
+ },
+ {
+  "id": "f5655",
+  "query": "loadKbNotesIndex"
+ },
+ {
+  "id": "f4055",
+  "query": "new Server"
+ },
+ {
+  "id": "f5541",
+  "query": "max line turn line limit turn limit slice .length"
+ },
+ {
+  "id": "f4518",
+  "query": "identityAliases"
+ },
+ {
+  "id": "f3517",
+  "query": "getOrInstallStableVersion resolveHooksDir mcpServerEntry .coldstart', 'versions versions/ cpSync"
+ },
+ {
+  "id": "f6007",
+  "query": "compacted"
+ },
+ {
+  "id": "f5552",
+  "query": "freshMarker lineCount lines.length"
+ },
+ {
+  "id": "f4701",
+  "query": "import css class=\\"
+ },
+ {
+  "id": "f3442",
+  "query": "NoteType noteType kind"
+ },
+ {
+  "id": "f5550",
+  "query": "baseline RESUMED_ATTACH"
+ },
+ {
+  "id": "f5731",
+  "query": "astro site-astro cloudflare vercel netlify"
+ },
+ {
+  "id": "f5572",
+  "query": "inject-log injectLog logInject"
+ },
+ {
+  "id": "f5289",
+  "query": "build-site-page notebook-page.html graph-page.html"
+ },
+ {
+  "id": "f6607",
+  "query": "skip"
+ },
+ {
+  "id": "f5579",
+  "query": "notebook-page"
+ },
+ {
+  "id": "f6159",
+  "query": "function logCaptureEvent"
+ },
+ {
+  "id": "f5571",
+  "query": "inject-log"
+ },
+ {
+  "id": "f3441",
+  "query": "single flow"
+ },
+ {
+  "id": "f5564",
+  "query": "API_ARG_RE"
+ },
+ {
+  "id": "f5398",
+  "query": "inject-log miss-log"
+ },
+ {
+  "id": "f6118",
+  "query": "kb-recall.mjs"
+ },
+ {
+  "id": "f4519",
+  "query": "retract"
+ },
+ {
+  "id": "f5828",
+  "query": "USER_COMMANDS repairAliases REPAIR_ALIASES"
+ },
+ {
+  "id": "f5595",
+  "query": "stripGenerics extractJava extractSfcScripts"
+ },
+ {
+  "id": "f3573",
+  "query": "buildKbNotesIndex saveKbNotesIndex"
+ },
+ {
+  "id": "f5291",
+  "query": "commit function ommit git commit git add"
+ },
+ {
+  "id": "f6262",
+  "query": "kb-elicit.mjs"
+ },
+ {
+  "id": "f5435",
+  "query": "next:"
+ },
+ {
+  "id": "f3583",
+  "query": "in-flight backward-looking PR-review capture Stop hook deep-read"
+ },
+ {
+  "id": "f5194",
+  "query": "cacheDir CacheDir coldstart/cache .coldstart"
+ },
+ {
+  "id": "f3543",
+  "query": "npm publish npm-publish release"
+ },
+ {
+  "id": "f4732",
+  "query": "article-grid article-card blog-sec"
+ },
+ {
+  "id": "f6271",
+  "query": "initSkeleton"
+ },
+ {
+  "id": "f4576",
+  "query": "gitignore check-ignore add --force"
+ },
+ {
+  "id": "f4072",
+  "query": "node-version runs-on"
+ },
+ {
+  "id": "f4788",
+  "query": "docs.css landing.css"
+ },
+ {
+  "id": "f5959",
+  "query": "compaction detected"
+ },
+ {
+  "id": "f4129",
+  "query": "export function log function log const log"
+ },
+ {
+  "id": "f4686",
+  "query": "gtag google-analytics googletagmanager analytics"
+ },
+ {
+  "id": "f3439",
+  "query": "'.coldstart' \\.coldstart /.coldstart/ join '.coldstart'"
+ },
+ {
+  "id": "f6111",
+  "query": "capture-instructions.md"
+ },
+ {
+  "id": "f5984",
+  "query": "requireNotebook initSkeleton"
+ },
+ {
+  "id": "f3479",
+  "query": "kbLookup lookup renderLookup"
+ }
+]
