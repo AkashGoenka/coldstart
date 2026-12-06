@@ -16,6 +16,7 @@
 
 // MUST stay the first import: it only covers regexes created after it.
 import "./regex-engine.mjs";
+import { exitAfterFlush } from "./exit-after-flush.mjs";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -148,5 +149,5 @@ process.on("unhandledRejection", (e) => { log(`unhandled ${e?.stack || e}`); pro
   } catch (e) {
     log(`handler ${e?.stack || e}`); // fail-open
   }
-  process.exit(0);
+  exitAfterFlush();
 })();

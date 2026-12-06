@@ -30,6 +30,7 @@
 
 // MUST stay the first import: it only covers regexes created after it.
 import "./regex-engine.mjs";
+import { exitAfterFlush } from "./exit-after-flush.mjs";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -183,7 +184,7 @@ function soleMarkerUnderRoot(root) {
   if (candidates.length > 1) return { marker: null, ambiguous: true };
   return { marker: null, ambiguous: false };
 }
-if (process.argv.includes("--manual")) {
+function runManual() {
   try {
     const rootArg = argValue("--root");
     // Walk up to a real coldstart repo; none → refuse, since the worklist write below
@@ -191,7 +192,7 @@ if (process.argv.includes("--manual")) {
     const root = findRepoRoot(rootArg ? resolve(rootArg) : process.cwd());
     if (!root) {
       process.stdout.write("Not inside a coldstart repo (no .coldstart/.coldstartignore or .coldstart/notebook/okf.yaml) — run `coldstart init` in the repo first.\n");
-      process.exit(0);
+      return exitAfterFlush();
     }
     setLogRoot(root);
     const sidArg = String(argValue("--session") || "").replace(/[^A-Za-z0-9_-]/g, "");
@@ -205,7 +206,7 @@ if (process.argv.includes("--manual")) {
           "the other sessions working here so only one remains.\n",
         );
         log(`MANUAL ambiguous-no-session root=${root}`);
-        process.exit(0);
+        return exitAfterFlush();
       }
       found = sole.marker;
       if (found) log(`MANUAL sole-marker-fallback sid=${found.sid} root=${root}`);
@@ -216,7 +217,7 @@ if (process.argv.includes("--manual")) {
         "Do a turn or two of real work here, then run /capture-notes again.\n",
       );
       log(`MANUAL no-session root=${root}`);
-      process.exit(0);
+      return exitAfterFlush();
     }
     if (!found) {
       process.stdout.write(
@@ -224,7 +225,7 @@ if (process.argv.includes("--manual")) {
         "and edit files. Do a turn or two of real work here, then run /capture-notes again.\n",
       );
       log(`MANUAL no-marker-for-session sid=${sidArg} root=${root}`);
-      process.exit(0);
+      return exitAfterFlush();
     }
     log(`MANUAL session sid=${found.sid} root=${root}`);
     const { sid, state, path: markerPath } = found;
@@ -255,7 +256,7 @@ if (process.argv.includes("--manual")) {
     if (!files.length) {
       process.stdout.write("Everything worked on so far is already captured — nothing new to write right now.\n");
       log(`MANUAL nothing-new session=${sid}`);
-      process.exit(0);
+      return exitAfterFlush();
     }
     const entries = worklistEntries(CLI, root, files, state.files, log);
     // Manual capture resolves the invoking session's MAIN marker (markerForSession
@@ -277,15 +278,16 @@ if (process.argv.includes("--manual")) {
     logCaptureEvent(root, { event: "fire", reason: "manual", session: sid, files: files.length });
     log(`FIRE manual session=${sid} files=${files.length}`);
     process.stdout.write(payload + "\n");
-    process.exit(0);
+    return exitAfterFlush();
   } catch (e) {
     log(`MANUAL error ${e?.stack || e}`);
     process.stdout.write("Could not assemble a capture worklist right now.\n");
-    process.exit(0);
+    return exitAfterFlush();
   }
 }
 
-(async () => {
+if (process.argv.includes("--manual")) runManual();
+else (async () => {
   let input = {};
   try {
     const raw = await readStdin();
@@ -469,5 +471,5 @@ if (process.argv.includes("--manual")) {
   } catch (e) {
     log(`handler ${e?.stack || e}`); // fail-open: no stdout → stop allowed
   }
-  process.exit(0);
+  exitAfterFlush();
 })();
