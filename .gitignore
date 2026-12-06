@@ -15,3 +15,7 @@ scripts/probe-output/
 # notebook/ stays local (notes/ derived md, .metrics/, worklists).
 .coldstart/*
 !.coldstart/notebook
+
+# Rust find ranker (crates/find): build output; the .node binaries are built per platform in CI
+crates/find/target/
+native/*.node

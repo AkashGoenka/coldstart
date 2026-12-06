@@ -1,0 +1,34 @@
+[package]
+name = "coldstart-find"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "coldstart find ranking (body scan + score + sort), loaded by Node through napi-rs"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+napi = { version = "3.16.3", default-features = false, features = ["napi8"] }
+napi-derive = "3.7.2"
+flate2 = "1.1.11"
+grep-matcher = "0.1.10"
+grep-regex = "0.1.15"
+grep-searcher = "0.1.18"
+icu_collator = "2.4.1"
+ignore = "0.4.35"
+libm = "0.2.16"
+memchr = "2.8.3"
+rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[build-dependencies]
+napi-build = "2.7.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = false
+strip = "symbols"

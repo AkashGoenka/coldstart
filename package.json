@@ -52,7 +52,8 @@
     "build": "tsc --noEmit false",
     "dev": "tsc --watch",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "build:native": "napi build --cwd crates/find --platform --release --esm --js index.js --dts index.d.ts --output-dir ../../native"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
@@ -66,6 +67,7 @@
     "tokenizers": "0.23.2"
   },
   "devDependencies": {
+    "@napi-rs/cli": "3.10.12",
     "@types/node": "^22",
     "recheck": "^4.6.2",
     "typescript": "^5",
