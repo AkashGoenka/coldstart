@@ -7,6 +7,8 @@ import { buildKbNotesIndex, saveKbNotesIndex, loadKbNotesIndex, kbNotesIndexPath
 import { appendRecord } from '../src/kb/raw-log.js';
 import { kbLint } from '../src/kb/lint.js';
 import type { CodebaseIndex } from '../src/types.js';
+import { buildIndex } from '../src/index.js';
+import { saveCachedIndex, cacheSource } from '../src/cache/disk-cache.js';
 
 let root: string;
 let cacheDir: string;
@@ -17,16 +19,22 @@ beforeEach(() => {
 });
 afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(`${root}.cache`, { recursive: true, force: true });
   fs.rmSync(cacheDir, { recursive: true, force: true });
 });
 
-/** Minimal index stub — just what buildKbNotesIndex and collectCoverage need. */
-function fakeIndex(files: Record<string, string[]>): CodebaseIndex {
+/** Minimal index stub — just what lane 2 (symbols/paths) needs — backed by a real saved cache of `root` as it is now:
+ *  the absence re-check scans in Rust over the cache's file set (cacheSource), like the keeper's index. */
+async function fakeIndex(files: Record<string, string[]>): Promise<CodebaseIndex> {
   const map = new Map<string, { path: string; symbols: { name: string }[] }>();
   for (const [rel, syms] of Object.entries(files)) {
     map.set(rel, { path: path.join(root, rel), symbols: syms.map((name) => ({ name })) });
   }
-  return { rootDir: root, files: map } as unknown as CodebaseIndex;
+  const index = { rootDir: root, files: map } as unknown as CodebaseIndex;
+  const real = await buildIndex(root, [], [], true);
+  await saveCachedIndex(real, `${root}.cache`);
+  cacheSource.set(index, cacheSource.get(real)!);
+  return index;
 }
 
 function writeRepoFile(rel: string, content: string): void {
@@ -44,7 +52,7 @@ describe('kb notes index', () => {
       anchors: [{ path: 'src/main.ts' }],
     });
 
-    const index = fakeIndex({ 'src/main.ts': ['main'] });
+    const index = await fakeIndex({ 'src/main.ts': ['main'] });
     const built = await buildKbNotesIndex(index, root);
 
     expect(built.v).toBe(2);
@@ -93,7 +101,7 @@ describe('kb notes index', () => {
       anchors: [{ path: 'src/unindexed.ts' }],
     });
 
-    const index = fakeIndex({ 'src/indexed.ts': ['foo', 'Bar'] });
+    const index = await fakeIndex({ 'src/indexed.ts': ['foo', 'Bar'] });
     const built = await buildKbNotesIndex(index, root);
 
     expect(built.anchors['src/indexed.ts']).toEqual(['foo', 'Bar']);
@@ -126,7 +134,7 @@ describe('kb notes index', () => {
       scope: { terms: ['special_marker'], globs: ['src/has_*'] },
     });
 
-    const index = fakeIndex({
+    const index = await fakeIndex({
       'src/has_term.ts': [],
       'src/excluded.ts': [],
       'src/clean.ts': [],
@@ -180,7 +188,7 @@ describe('kb notes index', () => {
       id: 'retracted-absence', type: 'lesson', op: 'retract', target: { kind: 'note' },
     });
 
-    const index = fakeIndex({ 'src/main.ts': [] });
+    const index = await fakeIndex({ 'src/main.ts': [] });
     const built = await buildKbNotesIndex(index, root);
 
     // Only the active note gets a stamp
@@ -199,7 +207,7 @@ describe('kb notes index', () => {
       scope: { terms: ['rate_limit'] },
     });
 
-    const index = fakeIndex({ 'src/main.ts': [] });
+    const index = await fakeIndex({ 'src/main.ts': [] });
     const builtKb = await buildKbNotesIndex(index, root);
 
     // With a notes index whose stamp has matches → absence-stale finding
@@ -236,7 +244,7 @@ describe('kb notes index', () => {
       scope: { terms: ['never_implemented'] },
     });
 
-    const index = fakeIndex({ 'src/main.ts': [] });
+    const index = await fakeIndex({ 'src/main.ts': [] });
     const built = await buildKbNotesIndex(index, root);
 
     // Empty matches means the absence holds
@@ -261,7 +269,7 @@ describe('kb notes index', () => {
       ],
     });
 
-    const index = fakeIndex({
+    const index = await fakeIndex({
       'src/a.ts': ['funcA'],
       'src/b.ts': ['funcB'],
     });
@@ -273,7 +281,7 @@ describe('kb notes index', () => {
 
   it('builtin timestamp: builtAt is approximately current time', async () => {
     const before = Date.now();
-    const index = fakeIndex({});
+    const index = await fakeIndex({});
     const built = await buildKbNotesIndex(index, root);
     const after = Date.now();
 
@@ -292,7 +300,7 @@ describe('kb notes index', () => {
     });
 
     const before = Date.now();
-    const index = fakeIndex({ 'src/main.ts': [] });
+    const index = await fakeIndex({ 'src/main.ts': [] });
     const built = await buildKbNotesIndex(index, root);
     const after = Date.now();
 
@@ -341,7 +349,7 @@ describe('deriveRenames — a vanished anchor follows a byte-exact move', () => 
     fs.mkdirSync(path.join(root, 'src/kb'), { recursive: true });
     git('mv', 'src/store.ts', 'src/kb/store.ts'); git('commit', '-qm', 'move store');
 
-    const built = await buildKbNotesIndex(fakeIndex({}), root);
+    const built = await buildKbNotesIndex(await fakeIndex({}), root);
     expect(built.renames['src/store.ts']?.to).toBe('src/kb/store.ts');
   });
 
@@ -354,7 +362,7 @@ describe('deriveRenames — a vanished anchor follows a byte-exact move', () => 
     writeRepoFile('src/kb/store.ts', BODY);
     fs.rmSync(path.join(root, 'src/store.ts'));
 
-    const built = await buildKbNotesIndex(fakeIndex({}), root);
+    const built = await buildKbNotesIndex(await fakeIndex({}), root);
     expect(built.renames['src/store.ts']?.to).toBe('src/kb/store.ts');
   });
 
@@ -366,7 +374,7 @@ describe('deriveRenames — a vanished anchor follows a byte-exact move', () => 
     fs.rmSync(path.join(root, 'src/store.ts'));
     writeRepoFile('a.ts', BODY); writeRepoFile('b.ts', BODY); // two byte-identical
 
-    const built = await buildKbNotesIndex(fakeIndex({}), root);
+    const built = await buildKbNotesIndex(await fakeIndex({}), root);
     expect(built.renames['src/store.ts']).toBeUndefined();
   });
 
@@ -377,7 +385,7 @@ describe('deriveRenames — a vanished anchor follows a byte-exact move', () => 
     noteFor('src/store.ts');
     writeRepoFile('src/copy.ts', BODY); // copy — original stays put
 
-    const built = await buildKbNotesIndex(fakeIndex({}), root);
+    const built = await buildKbNotesIndex(await fakeIndex({}), root);
     expect(built.renames['src/store.ts']).toBeUndefined();
   });
 
@@ -391,7 +399,7 @@ describe('deriveRenames — a vanished anchor follows a byte-exact move', () => 
     fs.appendFileSync(path.join(root, 'src/kb/store.ts'), '// EDIT changes the bytes\n');
     git('add', '.'); git('commit', '-qm', 'move+edit store');
 
-    const built = await buildKbNotesIndex(fakeIndex({}), root);
+    const built = await buildKbNotesIndex(await fakeIndex({}), root);
     expect(built.renames['src/store.ts']).toBeUndefined();
   });
 });

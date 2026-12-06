@@ -1,0 +1,368 @@
+{
+ "frobnicate": {
+  "terms": [
+   "frobnicate"
+  ],
+  "ranked": [
+   [
+    "src/frob_nicate.ts",
+    [
+     "frobnicate"
+    ]
+   ],
+   [
+    "src/crlf.ts",
+    [
+     "frobnicate"
+    ]
+   ],
+   [
+    "src/kelvin.ts",
+    [
+     "frobnicate"
+    ]
+   ],
+   [
+    "src/longs.ts",
+    [
+     "frobnicate"
+    ]
+   ],
+   [
+    "src/utf16le.ts",
+    [
+     "frobnicate"
+    ]
+   ],
+   [
+    "tests/frob.test.ts",
+    [
+     "frobnicate"
+    ]
+   ]
+  ]
+ },
+ "zebracorn quokkafy": {
+  "terms": [
+   "zebracorn",
+   "quokkafy"
+  ],
+  "ranked": [
+   [
+    "src/zebracorn/index.ts",
+    [
+     "zebracorn"
+    ]
+   ],
+   [
+    "src/utf8bom.ts",
+    [
+     "quokkafy",
+     "zebracorn"
+    ]
+   ],
+   [
+    "src/dotted-i.ts",
+    [
+     "quokkafy"
+    ]
+   ],
+   [
+    "src/utf16be.ts",
+    [
+     "quokkafy"
+    ]
+   ],
+   [
+    "src/utf16le.ts",
+    [
+     "zebracorn"
+    ]
+   ]
+  ]
+ },
+ "panelogix logix": {
+  "terms": [
+   "panelogix",
+   "logix"
+  ],
+  "ranked": [
+   [
+    "src/overlap.ts",
+    [
+     "logix",
+     "panelogix"
+    ]
+   ]
+  ]
+ },
+ "Reporter Reporters ExpressionReporter": {
+  "terms": [
+   "Reporter",
+   "Reporters",
+   "ExpressionReporter"
+  ],
+  "ranked": [
+   [
+    "src/nested.ts",
+    [
+     "ExpressionReporter",
+     "Reporter",
+     "Reporters"
+    ]
+   ]
+  ]
+ },
+ "state kelvin": {
+  "terms": [
+   "state",
+   "kelvin"
+  ],
+  "ranked": [
+   [
+    "src/kelvin.ts",
+    [
+     "kelvin"
+    ]
+   ],
+   [
+    "src/longs.ts",
+    [
+     "state"
+    ]
+   ]
+  ]
+ },
+ "istanbul quokkafy": {
+  "terms": [
+   "istanbul",
+   "quokkafy"
+  ],
+  "ranked": [
+   [
+    "src/dotted-i.ts",
+    [
+     "quokkafy"
+    ]
+   ],
+   [
+    "src/utf16be.ts",
+    [
+     "quokkafy"
+    ]
+   ],
+   [
+    "src/utf8bom.ts",
+    [
+     "quokkafy"
+    ]
+   ]
+  ]
+ },
+ "frob-nicate frob_nicate": {
+  "terms": [
+   "frob-nicate",
+   "frob_nicate"
+  ],
+  "ranked": [
+   [
+    "src/frob_nicate.ts",
+    [
+     "frob-nicate",
+     "frob_nicate"
+    ]
+   ]
+  ]
+ },
+ "tiebreak": {
+  "terms": [
+   "tiebreak"
+  ],
+  "ranked": [
+   [
+    "src/tie_c.ts",
+    [
+     "tiebreak"
+    ]
+   ],
+   [
+    "src/tie-a.ts",
+    [
+     "tiebreak"
+    ]
+   ],
+   [
+    "src/Tie-b.ts",
+    [
+     "tiebreak"
+    ]
+   ]
+  ]
+ },
+ "tiebreak frobnicate zebracorn": {
+  "terms": [
+   "tiebreak",
+   "frobnicate",
+   "zebracorn"
+  ],
+  "ranked": [
+   [
+    "src/zebracorn/index.ts",
+    [
+     "zebracorn"
+    ]
+   ],
+   [
+    "src/frob_nicate.ts",
+    [
+     "frobnicate"
+    ]
+   ],
+   [
+    "src/utf16le.ts",
+    [
+     "frobnicate",
+     "zebracorn"
+    ]
+   ],
+   [
+    "src/crlf.ts",
+    [
+     "frobnicate"
+    ]
+   ],
+   [
+    "src/kelvin.ts",
+    [
+     "frobnicate"
+    ]
+   ],
+   [
+    "src/longs.ts",
+    [
+     "frobnicate"
+    ]
+   ],
+   [
+    "src/tie_c.ts",
+    [
+     "tiebreak"
+    ]
+   ],
+   [
+    "src/tie-a.ts",
+    [
+     "tiebreak"
+    ]
+   ],
+   [
+    "src/Tie-b.ts",
+    [
+     "tiebreak"
+    ]
+   ],
+   [
+    "src/utf8bom.ts",
+    [
+     "zebracorn"
+    ]
+   ],
+   [
+    "tests/frob.test.ts",
+    [
+     "frobnicate"
+    ]
+   ]
+  ]
+ },
+ "nothinghere": {
+  "terms": [
+   "nothinghere"
+  ],
+  "empty": "no-match"
+ },
+ "ab": {
+  "terms": [],
+  "empty": "no-terms"
+ },
+ "... 12 []": {
+  "terms": [],
+  "empty": "no-terms"
+ },
+ "makeZebracorn frobNicate quokkafy panelogix": {
+  "terms": [
+   "makeZebracorn",
+   "frobNicate",
+   "quokkafy",
+   "panelogix"
+  ],
+  "ranked": [
+   [
+    "src/zebracorn/index.ts",
+    [
+     "makeZebracorn"
+    ]
+   ],
+   [
+    "src/frob_nicate.ts",
+    [
+     "frobNicate"
+    ]
+   ],
+   [
+    "src/crlf.ts",
+    [
+     "frobNicate"
+    ]
+   ],
+   [
+    "src/dotted-i.ts",
+    [
+     "quokkafy"
+    ]
+   ],
+   [
+    "src/kelvin.ts",
+    [
+     "frobNicate"
+    ]
+   ],
+   [
+    "src/longs.ts",
+    [
+     "frobNicate"
+    ]
+   ],
+   [
+    "src/overlap.ts",
+    [
+     "panelogix"
+    ]
+   ],
+   [
+    "src/utf16be.ts",
+    [
+     "quokkafy"
+    ]
+   ],
+   [
+    "src/utf16le.ts",
+    [
+     "frobNicate"
+    ]
+   ],
+   [
+    "src/utf8bom.ts",
+    [
+     "quokkafy"
+    ]
+   ],
+   [
+    "tests/frob.test.ts",
+    [
+     "frobNicate"
+    ]
+   ]
+  ]
+ }
+}

@@ -207,6 +207,9 @@ export async function runFind(argv: string[], buildIndex: BuildFn): Promise<numb
   // Keep the on-disk cache live for uncommitted edits: ensure a background
   // keeper is running (cheap no-op when one already is).
   await ensureKeeper(root);
+  // The Rust ranker reads the cache on its own: start it now so it runs while the index loads (rankFiles picks it up).
+  const { prestartRank } = await import('./server/native-rank.js');
+  prestartRank(root, getCacheDir(root, flags.cacheDir), query);
   const index = await getIndex(root, flags.cacheDir, buildIndex, 'find');
   if (!index) { err('[coldstart] no index available'); return 1; }
 

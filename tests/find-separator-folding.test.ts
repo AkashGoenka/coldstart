@@ -2,8 +2,10 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import { foldSep, collectCoverage, buildNoteMap } from '../src/server/find.js';
+import { foldSep, rankFiles, buildNoteMap } from '../src/server/find.js';
 import { appendRecord } from '../src/kb/raw-log.js';
+import { buildIndex } from '../src/index.js';
+import { saveCachedIndex, loadCachedIndex } from '../src/cache/disk-cache.js';
 import type { CodebaseIndex } from '../src/types.js';
 
 /**
@@ -30,13 +32,15 @@ function writeRepoFile(rel: string, content: string): void {
   fs.writeFileSync(abs, content);
 }
 
-function fakeIndex(files: Record<string, string[]>): CodebaseIndex {
-  const map = new Map<string, { path: string; symbols: { name: string }[] }>();
+/** A real index over `files` (path → class names), saved and re-loaded like a reader's: find ranks from the cache. */
+async function indexOf(files: Record<string, string[]>): Promise<CodebaseIndex> {
   for (const [rel, syms] of Object.entries(files)) {
-    writeRepoFile(rel, 'x = 1\n'); // body carries NO query term
-    map.set(rel, { path: path.join(root, rel), symbols: syms.map((name) => ({ name })) });
+    // body: only the declarations, so a separator-variant term (spatial-view) can match nothing but the name/path
+    writeRepoFile(rel, syms.map((name) => `class ${name}:\n    pass\n`).join(''));
   }
-  return { rootDir: root, files: map } as unknown as CodebaseIndex;
+  const base = path.join(root, '.cache');
+  await saveCachedIndex(await buildIndex(root, [], [], true), base);
+  return (await loadCachedIndex(root, base, 'find'))!;
 }
 
 describe('separator folding (name/path/symbol channels)', () => {
@@ -47,13 +51,14 @@ describe('separator folding (name/path/symbol channels)', () => {
   });
 
   it('all four renderings of one compound reach both the snake-named path and the PascalCase symbol', async () => {
-    const index = fakeIndex({
+    const index = await indexOf({
       'app/migrations/11857_spatial_view_source_identifier_filter.py': ['Migration'],
       'app/models.py': ['SpatialView'],
       'app/unrelated.py': ['Widget'],
     });
     for (const variant of ['spatial-view', 'spatial_view', 'spatialview', 'SpatialView']) {
-      const cov = await collectCoverage(index, root, [variant]);
+      const r = await rankFiles(index, root, variant);
+      const cov = new Map('empty' in r ? [] : r.ranked);
       expect(cov.get('app/migrations/11857_spatial_view_source_identifier_filter.py'), variant).toBeDefined();
       expect(cov.get('app/models.py'), variant).toBeDefined();
       expect(cov.get('app/unrelated.py'), variant).toBeUndefined();

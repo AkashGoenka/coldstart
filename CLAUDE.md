@@ -27,7 +27,7 @@ Key files:
 - `src/cli.ts` — CLI readers (`find`/`gs`/`index`)
 - `src/indexer/` — walk / parse / resolve / graph / patch / reconcile / invariants / parse-guard / cochange
 - `src/server/find.ts` — the `find` engine (buildRichPage), shared by CLI + MCP
-- `src/server/searcher.ts` — ripgrep resolution for find's scan pass
+- `src/server/native-rank.ts` + `crates/find/` — find's ranking in Rust (napi-rs; scan + score + sort over the keeper's cache), prebuilt per platform into `native/`
 - `src/server/tools.ts` — `gs` handler + symbol-body slicing
 - `src/server/mcp.ts` — MCP tool defs + stdio server
 - `src/index-manager.ts` — keeper state machine (watch → patch vs rebuild → save, atomic swap)

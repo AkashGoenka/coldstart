@@ -265,8 +265,9 @@ fn scan_bodies<const W: usize>(idx: &Index, terms: &[String], known: &(dyn Fn(u3
 // ---------------------------------------------------------------- rank
 struct Ranked { terms: Vec<String>, empty: Option<&'static str>, ranked: Vec<u32>, masks: Vec<Vec<u32>> }
 
-fn rank_query(idx: &Index, collator: &icu_collator::CollatorBorrowed, raw: &str, threads: usize) -> R<Ranked> {
-    let terms = parse_terms(raw);
+fn rank_query(idx: &Index, collator: &icu_collator::CollatorBorrowed, raw: &str, raw_terms: Option<&[String]>, threads: usize) -> R<Ranked> {
+    // raw_terms: matched exactly as given (coverage(): absence-note re-checks store phrases like `flags.tests`)
+    let terms = match raw_terms { Some(t) => t.to_vec(), None => parse_terms(raw) };
     if terms.is_empty() { return Ok(Ranked { terms, empty: Some("no-terms"), ranked: vec![], masks: vec![] }); }
     match terms.len().div_ceil(64) {
         0..=2 => rank_w::<2>(idx, collator, terms, threads),
@@ -344,7 +345,7 @@ pub struct RankOutput {
 
 pub struct RankData { terms: Vec<String>, empty: Option<String>, paths: Vec<String>, term_idx: Vec<u32>, offsets: Vec<u32>, r#gen: Option<u32>, load_ms: f64, rank_ms: f64 }
 
-pub struct RankTask { root: String, cache_dir: String, query: String, cache_version: String, threads: usize }
+pub struct RankTask { root: String, cache_dir: String, query: String, terms: Option<Vec<String>>, cache_version: String, threads: usize }
 
 fn run(t: &RankTask) -> R<RankData> {
     let t0 = Instant::now();
@@ -352,7 +353,7 @@ fn run(t: &RankTask) -> R<RankData> {
     let collator = icu_collator::Collator::try_new(Default::default(), Default::default()).map_err(|e| format!("collator: {e}"))?;
     let load_ms = ms(t0);
     let t1 = Instant::now();
-    let r = rank_query(&idx, &collator, &t.query, t.threads)?;
+    let r = rank_query(&idx, &collator, &t.query, t.terms.as_deref(), t.threads)?;
     let mut offsets = Vec::with_capacity(r.ranked.len() + 1);
     let mut term_idx = Vec::new();
     offsets.push(0u32);
@@ -383,5 +384,12 @@ impl Task for RankTask {
 /// libuv thread pool; the body scan uses `threads` walker threads (default 4: measured fastest on JMRI, 8 is slower).
 #[napi]
 pub fn rank(root: String, cache_dir: String, query: String, cache_version: String, threads: Option<u32>) -> AsyncTask<RankTask> {
-    AsyncTask::new(RankTask { root, cache_dir, query, cache_version, threads: threads.unwrap_or(4).max(1) as usize })
+    AsyncTask::new(RankTask { root, cache_dir, query, terms: None, cache_version, threads: threads.unwrap_or(4).max(1) as usize })
+}
+
+/// `rank` over `terms` taken literally (no term parsing: phrases, dots and short terms are kept), same output. For the
+/// keeper's absence-note re-check, which needs the files containing each stored term, not a parsed query.
+#[napi]
+pub fn coverage(root: String, cache_dir: String, terms: Vec<String>, cache_version: String, threads: Option<u32>) -> AsyncTask<RankTask> {
+    AsyncTask::new(RankTask { root, cache_dir, query: String::new(), terms: Some(terms), cache_version, threads: threads.unwrap_or(4).max(1) as usize })
 }

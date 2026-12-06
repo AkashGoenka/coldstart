@@ -17,10 +17,13 @@ interface RawRankOutput {
 }
 
 export type NativeRanking =
-  | { empty: 'no-terms' | 'no-match'; terms: string[] }
+  | { empty: 'no-terms' | 'no-match'; terms: string[]; generation?: number }
   | { terms: string[]; ranked: [string, Set<string>][]; generation?: number; loadMs: number; rankMs: number };
 
-type Binding = { rank: (root: string, cacheDir: string, query: string, cacheVersion: string, threads?: number) => Promise<unknown> };
+type Binding = {
+  rank: (root: string, cacheDir: string, query: string, cacheVersion: string, threads?: number) => Promise<unknown>;
+  coverage: (root: string, cacheDir: string, terms: string[], cacheVersion: string, threads?: number) => Promise<unknown>;
+};
 let binding: Promise<Binding> | null = null;
 
 function load(): Promise<Binding> {
@@ -39,8 +42,18 @@ function load(): Promise<Binding> {
 /** Rank `query` over the cache in `cacheDir` (the REPO's cache dir, getCacheDir(root, base)). */
 export async function nativeRank(root: string, cacheDir: string, query: string): Promise<NativeRanking> {
   const b = await load();
-  const r = (await b.rank(root, cacheDir, query, CACHE_VERSION)) as RawRankOutput;
-  if (r.empty === 'no-terms' || r.empty === 'no-match') return { empty: r.empty, terms: r.terms };
+  return decode((await b.rank(root, cacheDir, query, CACHE_VERSION)) as RawRankOutput);
+}
+
+/** Like nativeRank, but over `terms` matched exactly as given (no term parsing): the files containing each one in
+ *  body, path or symbol names. The keeper's absence-note re-check (src/kb/notes-index.ts). */
+export async function nativeCoverage(root: string, cacheDir: string, terms: string[]): Promise<NativeRanking> {
+  const b = await load();
+  return decode((await b.coverage(root, cacheDir, terms, CACHE_VERSION)) as RawRankOutput);
+}
+
+function decode(r: RawRankOutput): NativeRanking {
+  if (r.empty === 'no-terms' || r.empty === 'no-match') return { empty: r.empty, terms: r.terms, generation: r.generation };
   const ranked: [string, Set<string>][] = new Array(r.paths.length);
   for (let i = 0; i < r.paths.length; i++) {
     const s = new Set<string>();
@@ -48,4 +61,25 @@ export async function nativeRank(root: string, cacheDir: string, query: string):
     ranked[i] = [r.paths[i], s];
   }
   return { terms: r.terms, ranked, generation: r.generation, loadMs: r.loadMs, rankMs: r.rankMs };
+}
+
+/**
+ * Rankings started before the caller had the index (prestartRank), keyed by cache dir + query. The CLI readers start
+ * the Rust ranker first and load the index meanwhile: the ranker reads only paths + symbol names from the cache, so
+ * the two overlap (JMRI 750 → 400 ms in the step-0 trial). rankFiles takes the one matching its query, once.
+ */
+const started = new Map<string, Promise<NativeRanking>>();
+const key = (cacheDir: string, query: string): string => cacheDir + '\0' + query;
+
+export function prestartRank(root: string, cacheDir: string, query: string): void {
+  const p = nativeRank(root, cacheDir, query);
+  p.catch(() => undefined); // no cache yet / no binary: rankFiles reruns it and reports the error itself
+  started.set(key(cacheDir, query), p);
+}
+
+export function takePrestarted(cacheDir: string, query: string): Promise<NativeRanking> | undefined {
+  const k = key(cacheDir, query);
+  const p = started.get(k);
+  started.delete(k);
+  return p;
 }

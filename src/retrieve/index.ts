@@ -175,15 +175,20 @@ async function retrieveNotes(root: string, req: RetrieveRequest, query: string, 
   };
 }
 
+/** The file query a prompt-mode request ranks: the prompt reduced to its terms (null text → find mode, the text as
+ *  is). Exported so the recall CLI can start the Rust ranker on the same query before the index loads. */
+export function promptFileQuery(text: string | null): { skip: true; terms: string[] } | { skip: false; query: string } | null {
+  if (text === null) return null;
+  const r = reducePrompt(text);
+  return r.skip ? { skip: true, terms: r.terms } : { skip: false, query: r.terms.slice(0, 40).join(' ') };
+}
+
 async function retrieveFiles(index: CodebaseIndex, root: string, req: RetrieveRequest, cacheDir: string): Promise<{ terms: string[]; files: RetrievedFile[]; state: RetrieveResult['state']['files']; ranking?: FileRanking }> {
   const max = req.maxFiles ?? 3;
   const shown = new Set(req.shownFiles ?? []);
-  let terms: string;
-  if (req.mode === 'prompt') {
-    const r = reducePrompt(req.text);
-    if (r.skip) return { terms: r.terms, files: [], state: { ranker: 'none', reason: 'few-terms' } };
-    terms = r.terms.slice(0, 40).join(' ');
-  } else terms = req.text;
+  const q = promptFileQuery(req.mode === 'prompt' ? req.text : null);
+  if (q && q.skip) return { terms: q.terms, files: [], state: { ranker: 'none', reason: 'few-terms' } };
+  const terms = q ? q.query : req.text;
   const fr = await rankFiles(index, root, terms, {
     ...(req.mode === 'prompt' ? { embedQuery: req.text } : {}),
     cacheDir, rerankBudgetMs: req.embedBudgetMs ?? 800,

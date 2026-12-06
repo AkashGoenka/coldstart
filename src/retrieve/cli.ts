@@ -15,7 +15,8 @@ import { getCacheDir } from '../cache/disk-cache.js';
 import { ensureKeeper } from '../keeper.js';
 import { getIndex, type BuildFn } from '../cli.js';
 import { parseTranscript, cleanPrompt } from '../../hooks/session-facts.mjs';
-import { prevExchange, retrieve, type RetrieveMode, type RetrieveRequest } from './index.js';
+import { prestartRank } from '../server/native-rank.js';
+import { prevExchange, promptFileQuery, retrieve, type RetrieveMode, type RetrieveRequest } from './index.js';
 import { recall, wantsFiles, promptContext, orientMoment, type RecallRequest } from './recall.js';
 
 const err = (m: string) => process.stderr.write(m + '\n');
@@ -92,7 +93,13 @@ export async function runRecallCli(buildIndex: BuildFn): Promise<number> {
   let index = null;
   // files ride only on a first prompt (orientMoment): a follow-up never pays for the index load
   if (wantsFiles(req.prompt) && orientMoment(promptContext(req.prompt, req.memory))) {
-    const load = (async () => { await ensureKeeper(root); return getIndex(root, undefined, buildIndex, 'find'); })().catch(() => null);
+    const load = (async () => {
+      await ensureKeeper(root);
+      // start the Rust ranker on the files query now, so it runs while the index loads (rankFiles picks it up)
+      const q = promptFileQuery(cleanPrompt(req.prompt));
+      if (q && !q.skip) prestartRank(root, getCacheDir(root), q.query);
+      return getIndex(root, undefined, buildIndex, 'find');
+    })().catch(() => null);
     index = await Promise.race([load, new Promise<null>((res) => setTimeout(() => res(null), INDEX_DEADLINE_MS).unref?.())]);
   }
   const r = await recall(root, index, { ...req, host: req.host ?? 'claude' });
