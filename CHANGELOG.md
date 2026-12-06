@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-06
+
+### Changed
+- `find` ranks in a native Rust module instead of TypeScript plus ripgrep/git grep. Same results (checked file by
+  file against the old ranker), roughly twice as fast on a large repo (16k-file JMRI: 725 -> 375 ms per lookup).
+  The module is prebuilt for macOS (arm64, x64), Linux (x64, arm64; glibc and musl) and Windows (x64, arm64) and
+  ships inside the package, so the download is larger (about 18 MB). On any other platform `find` reports that the
+  native module did not load; there is no slower fallback any more.
+- Prompt-time recall on a large repo is much faster on the first prompt of a session (JMRI: 1.75 s -> 0.75 s,
+  identical output). The ranking starts while the index loads, and the embedder requests no longer wait for it.
+- The first prompt of a session always shows the most relevant files, even when no note matches; notes are held
+  to a stricter bar there. Markdown files are left out of that file list.
+- Subagents no longer get search nudges or the notebook capture prompt.
+
+### Fixed
+- After a commit that changed no working-tree file (including every notebook-only commit), `find`, `gs` and
+  recall waited 12 s and then served the previous index. The keeper now follows git HEAD.
+- Hook replies could arrive cut off on macOS when they were larger than the pipe buffer, so the host dropped them.
+- A regex in the nudge hooks could take seconds on very long tool output.
+
 ## [3.0.1] - 2026-11-30
 
 ### Fixed
