@@ -3,13 +3,78 @@ name: Publish to NPM
 on:
   release:
     types: [created]
-  # Alternatively, you can uncomment the following to trigger on push to main with tags:
-  # push:
-  #   tags:
-  #     - 'v*'
+  # Dry run: builds all 8 find ranker binaries and packs the package without publishing. Runs on PRs that touch
+  # the ranker or this workflow, so a broken cross-build shows up there instead of in the middle of a release.
+  pull_request:
+    paths:
+      - '.github/workflows/npm-publish.yml'
+      - 'crates/find/**'
+      - 'native/**'
+      - 'scripts/check-native-binaries.mjs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
+  # find ranks in Rust (crates/find, napi-rs) with no TypeScript fallback, so every platform's binary has to be
+  # inside the package. One job per target in crates/find/package.json; each uploads its .node file.
+  build-native:
+    name: native (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          # glibc: napi's prebuilt cross toolchain links against glibc 2.17, so the binary loads on old distros too
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, flags: --use-napi-cross }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-gnu, flags: --use-napi-cross }
+          # musl (alpine): cargo-zigbuild; a cdylib on musl must link the C runtime dynamically (-crt-static)
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, flags: -x, musl: true }
+          - { os: ubuntu-latest, target: aarch64-unknown-linux-musl, flags: -x, musl: true }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: windows-latest, target: aarch64-pc-windows-msvc }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Add Rust target
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Set up zig
+        if: matrix.musl
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/find
+          key: ${{ matrix.target }}
+
+      - name: Build
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.musl && '-C target-feature=-crt-static' || '' }}
+        run: npm run build:native -- --target ${{ matrix.target }} ${{ matrix.flags }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target }}
+          path: native/*.node
+          if-no-files-found: error
+
   publish:
+    needs: build-native
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -36,7 +101,32 @@ jobs:
       - name: Build project
         run: npm run build
 
+      # The committed native/index.js (the loader) stays; only the .node binaries come from the build jobs.
+      - name: Collect native binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: native
+          merge-multiple: true
+
+      - name: Check native binaries
+        run: |
+          ls -l native
+          node scripts/check-native-binaries.mjs
+
+      # This runner's own binary (linux-x64-gnu) must load through the shipped loader and answer a real query.
+      - name: Smoke-test the loader
+        run: |
+          node -e "import('./native/index.js').then(m => { if (typeof m.rank !== 'function' || typeof m.coverage !== 'function') process.exit(1); console.log('loaded', m.__napiBindingTarget) })"
+          node dist/index.js index --root . --cache-dir "$RUNNER_TEMP/cs-cache"
+          node dist/index.js find rankNative --root . --cache-dir "$RUNNER_TEMP/cs-cache" | tee "$RUNNER_TEMP/find.txt"
+          grep -q 'src/server/find.ts' "$RUNNER_TEMP/find.txt"
+
+      - name: Pack (dry run)
+        run: npm pack --dry-run 2>&1 | tail -15
+
       - name: Publish package
+        if: github.event_name == 'release'
         # --access public is REQUIRED alongside --provenance for a new package:
         # npm refuses to generate provenance for a package it would otherwise
         # create as private/restricted.

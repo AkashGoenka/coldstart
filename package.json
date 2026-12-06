@@ -16,7 +16,8 @@
     "dist",
     "hooks",
     "templates",
-    "vendor/wasm"
+    "vendor/wasm",
+    "native"
   ],
   "keywords": [
     "memory",
@@ -53,7 +54,8 @@
     "dev": "tsc --watch",
     "test": "vitest run",
     "test:watch": "vitest",
-    "build:native": "napi build --cwd crates/find --platform --release --esm --js index.js --dts index.d.ts --output-dir ../../native"
+    "build:native": "napi build --cwd crates/find --platform --release --esm --js index.js --dts index.d.ts --output-dir ../../native",
+    "prepublishOnly": "node scripts/check-native-binaries.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
