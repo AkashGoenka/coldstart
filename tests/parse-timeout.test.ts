@@ -62,7 +62,8 @@ beforeEach(() => {
 afterEach(() => {
   if (prevHome === undefined) delete process.env.COLDSTART_HOME; else process.env.COLDSTART_HOME = prevHome;
   if (prevMs === undefined) delete process.env.COLDSTART_PARSE_TIMEOUT_MS; else process.env.COLDSTART_PARSE_TIMEOUT_MS = prevMs;
-  fs.rmSync(tmp, { recursive: true, force: true });
+  // Windows: a file under home/daemon can still be open as the test ends (ENOTEMPTY on rmdir); Node retries those
+  fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 function write(rel: string, body: string): string {
