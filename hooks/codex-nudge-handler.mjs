@@ -138,7 +138,10 @@ function gitHead(root) {
 }
 
 // Evidence store regexes — paths printed in ANY output, and files named as ARGS.
-const PATH_RE = /[\w./-]+\.(?:py|js|jsx|ts|tsx|htm|html|vue|json|scss|css|rb|java)/g;
+// The lookbehind starts a match only where a path-like run begins. Without it every start position inside a long
+// run with no extension rescans to the run's end (quadratic: ~700 ms on 20 KB, flaked Windows regex-safety). Same
+// matches: a greedy match from the run start always ends at the run's last extension, so no later start could match.
+const PATH_RE = /(?<![\w./-])[\w./-]+\.(?:py|js|jsx|ts|tsx|htm|html|vue|json|scss|css|rb|java)/g;
 const FILE_ARG_RE =
   /(?<![\w/])([\w][\w./-]*\.(?:py|js|jsx|ts|tsx|htm|html|vue|json|scss|css|rb|java))\b/g;
 
