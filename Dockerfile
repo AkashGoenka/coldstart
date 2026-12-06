@@ -16,13 +16,11 @@ WORKDIR /app
 
 # Dependencies first so the layer caches independently of source edits.
 #
-# --ignore-scripts: the only dependency with a postinstall is @vscode/ripgrep,
-# which downloads a prebuilt ripgrep binary from GitHub at install time. Build
-# sandboxes are frequently network-restricted, and coldstart does not need it —
-# src/server/searcher.ts resolves a searcher at runtime and falls back through
-# git grep, then grep, then a Node scan. Verified: a clean `npm ci` in this
-# context leaves @vscode/ripgrep with no bin/ directory, and the server still
-# builds, starts, and answers introspection.
+# --ignore-scripts: build sandboxes are frequently network-restricted, and no
+# runtime dependency needs an install script. `find` ranks in a prebuilt native
+# module (native/*.node, shipped inside the npm package, not built here), so in
+# this image `find` reports the missing binary; the server still builds, starts,
+# and answers introspection, which is all this image is for.
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
 

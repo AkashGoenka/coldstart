@@ -303,6 +303,7 @@ export async function saveCachedIndex(
     gen,
   };
   await writeMetaAtomic(dir, meta);
+  cacheSource.set(index, { dir, gen });
 
   // Sweep AFTER the commit: drop generations older than the previous one,
   // plus any pre-generation / legacy-format files. keeper-state.json,
@@ -323,6 +324,12 @@ export async function saveCachedIndex(
 // ---------------------------------------------------------------------------
 // Load
 // ---------------------------------------------------------------------------
+
+/** Where an in-memory index lives on disk: its repo cache dir and the generation it was loaded from (or saved as).
+ *  The Rust find ranker reads that same cache on its own; find compares generations so a ranking computed from a
+ *  newer or older save than the loaded index is redone (src/server/find.ts rankFiles). A side table, not a field:
+ *  CodebaseIndex is built in many places that have no cache. */
+export const cacheSource = new WeakMap<CodebaseIndex, { dir: string; gen?: number }>();
 
 export async function loadCachedIndex(
   rootDir: string,
@@ -436,7 +443,7 @@ export async function loadCachedIndex(
       ...(line !== 0 ? { line } : {}),
     }));
 
-    return {
+    const loaded: CodebaseIndex = {
       rootDir: meta.rootDir,
       indexedAt: meta.timestamp,
       gitHead: meta.gitHead,
@@ -449,6 +456,8 @@ export async function loadCachedIndex(
       contentTokenPostings,
       ...(profile !== 'full' ? { profile } : {}),
     };
+    cacheSource.set(loaded, { dir, gen: meta.gen });
+    return loaded;
   } catch {
     return null; // missing/corrupt segment — caller rebuilds
   }

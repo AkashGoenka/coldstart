@@ -4,8 +4,9 @@
  * One command, one page, one read. The design (verified against the arches
  * q03/q09 traces, see docs/) fuses two signals the two-tool surface kept apart:
  *
- *   - grep-RECALL for candidate selection: ripgrep every term across the repo,
- *     rank files by DISTINCT-TERM COVERAGE. This catches body-level matches the
+ *   - grep-RECALL for candidate selection: scan every term across the repo
+ *     (the Rust ranker, crates/find, on ripgrep's walker and matcher), rank files
+ *     by DISTINCT-TERM COVERAGE. This catches body-level matches the
  *     declared-name index misses (nested defs, dynamic refs) and is the reason a
  *     discriminating file rises — it covers MORE of the query than its lookalikes.
  *   - AST + grep PRECISION per candidate: for the top files, print indexed
@@ -18,64 +19,18 @@
  * out-rank lookalikes. The skill instructs the agent to pass every salient
  * identifier from the task — that is the load-bearing half of this command.
  */
-import { execFile, execFileSync, spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import type { CodebaseIndex, IndexedFile, SymbolNode } from '../types.js';
 import type { FoldedNote } from '../kb/types.js';
 import { deriveRelatedFiles } from '../indexer/content-tokens.js';
-import { resolveRg, invalidateRg, type RgBinary } from './searcher.js';
+import { nativeRank, takePrestarted, type NativeRanking } from './native-rank.js';
+import { cacheSource } from '../cache/disk-cache.js';
 import { loadAll, notebookExists } from '../kb/store.js';
 import { NOTES_REL } from '../kb/raw-log.js';
 import { stampAnchors } from '../kb/freshness.js';
 import { isVendorOrMinified } from '../indexer/vendor.js';
 import { applyOrder, prefetchQueryVec, queryShape, rerankTop, W_PROMPT, W_PROSE, type RerankResult } from '../embedder/rerank.js';
 import { embedderDisabled } from '../../hooks/embed-client.mjs';
-
-/**
- * Candidate search is portable by design — no hard dependency on any external
- * binary. Ripgrep resolution (env var → PATH → bundled @vscode/ripgrep →
- * editor-app copies) lives in searcher.ts; below it we fall back so the
- * command never silently returns empty:
- *   rg → git grep → grep → in-process scan of indexed files.
- * The chosen backend is probed once per process (rg additionally persists
- * across processes via ~/.coldstart/searcher.json).
- */
-type Searcher =
-  | { kind: 'rg'; rg: RgBinary }
-  | { kind: 'gitgrep' }
-  | { kind: 'grep' }
-  | { kind: 'node' };
-let _searcher: Searcher | null = null;
-
-/** Per-term scans run concurrently up to this cap, each scan single-threaded.
- * Measured (jmri): 3 concurrent threads=1 git greps ≈ one combined pass (2.85s
- * vs 2.65s) WITH per-term attribution, vs 0.7-2.5s × N terms sequentially. */
-const SCAN_CONCURRENCY = 4;
-
-function probe(bin: string, args: string[], cwd: string, requireSuccess = false): boolean {
-  try {
-    execFileSync(bin, args, { cwd, stdio: 'ignore', timeout: 4000, windowsHide: true });
-    return true;
-  } catch (e: unknown) {
-    if (requireSuccess) return false;
-    // ENOENT = binary absent (unusable); any other exit = present but errored (usable)
-    return (e as { code?: string }).code !== 'ENOENT';
-  }
-}
-
-function pickSearcher(root: string): Searcher {
-  if (_searcher) return _searcher;
-  const rg = resolveRg();
-  if (rg) _searcher = { kind: 'rg', rg };
-  // The git probe MUST require exit 0: `rev-parse --is-inside-work-tree` is the
-  // work-tree test itself. With the lenient rule, any non-git root picked
-  // gitgrep, every `git grep` then failed, and find's body-content lane
-  // silently vanished (name/symbol matches only).
-  else if (probe('git', ['rev-parse', '--is-inside-work-tree'], root, true)) _searcher = { kind: 'gitgrep' };
-  else if (probe('grep', ['--version'], root)) _searcher = { kind: 'grep' };
-  else _searcher = { kind: 'node' };
-  return _searcher;
-}
 
 const MAX_CANDIDATES_LISTED = 12;
 const DETAIL_TOP = 3; // top files get an inline convergence preview; the rest list as bare paths
@@ -196,278 +151,6 @@ export function parseTerms(raw: string): string[] {
     out.push(w);
   }
   return out;
-}
-
-/** argv for one single-threaded per-term scan (they parallelize ACROSS terms). */
-function scanArgv(searcher: Exclude<Searcher, { kind: 'node' }>, term: string): { bin: string; args: string[]; argv0?: string } {
-  switch (searcher.kind) {
-    case 'rg':
-      // `-j2`: two worker threads per scan — bounded so N concurrent finds can't
-      // thrash (unbounded default threads was the original mechanism, see PR#46),
-      // but measured on jmri/M1: -j1 3-term recall 1.04s, -j2 0.60s, -j4 0.70s
-      // with sys-time blowup. 12 simultaneous -j2 scans finish in 0.8s — no thrash.
-      // rg skips .gitignore'd + binary files and searches untracked by default.
-      return { bin: searcher.rg.bin, args: ['-l', '-i', '-F', '-j', '2', '--', term, '.'], ...(searcher.rg.argv0 ? { argv0: searcher.rg.argv0 } : {}) };
-    case 'gitgrep':
-      // `-c grep.threads=1`: same bounded-threads reasoning as rg -j1 above.
-      // `--untracked`: also search new, uncommitted files — the index includes them
-      // (the keeper watches live edits), but plain `git grep` only sees tracked files.
-      return { bin: 'git', args: ['-c', 'grep.threads=1', 'grep', '--untracked', '-l', '-i', '-F', '-I', '-e', term] };
-    case 'grep':
-      return { bin: 'grep', args: ['-r', '-l', '-i', '-F', '-I', '--', term, '.'] };
-  }
-}
-
-/**
- * One line of scanner output → a file id that can be looked up in the index.
- *
- * Searchers are given `.` as their search root and echo it back in every hit:
- * `./src/a.ts` on POSIX, but `.\src\a.ts` on Windows. Only `./` used to be
- * stripped, so on Windows EVERY scanned path kept its `.\` prefix and its
- * backslashes, matched nothing in `index.files` (keyed by forward-slash ids),
- * and the whole repo-wide recall pass silently returned zero coverage — no
- * grep-recall in `find`, no `near` relations, and absence notes could never be
- * re-verified.
- *
- * Backslash translation is win32-only on purpose: on POSIX a backslash is a
- * legal filename character, so rewriting it there would corrupt real paths.
- */
-function normalizeScanPath(line: string): string {
-  let s = line.trim();
-  if (!s) return '';
-  if (process.platform === 'win32') s = s.split('\\').join('/');
-  return s.replace(/^\.\//, '');
-}
-
-/** Run one external scan; repo-relative paths, [] on no-match, null on SPAWN failure
- * (binary vanished — distinct from exit 1 so the caller can re-resolve rg). */
-function listFilesExternal(searcher: Exclude<Searcher, { kind: 'node' }>, root: string, term: string): Promise<string[] | null> {
-  const { bin, args, argv0 } = scanArgv(searcher, term);
-  return new Promise((resolve) => {
-    execFile(
-      bin,
-      args,
-      {
-        cwd: root,
-        encoding: 'utf8',
-        maxBuffer: 64 * 1024 * 1024,
-        windowsHide: true,
-        ...(argv0 ? { argv0 } : {}),
-      },
-      (err, stdout) => {
-        // execFile err: string `code` (ENOENT/EACCES) = spawn-level failure;
-        // numeric `code` = the tool ran and exited non-zero (= no matches).
-        if (err && typeof (err as { code?: unknown }).code === 'string') return resolve(null);
-        resolve((stdout ?? '').split('\n').map((l) => normalizeScanPath(l)).filter(Boolean));
-      },
-    );
-  });
-}
-
-/**
- * ripgrep body lane in ONE pass (replaces one repo-wide scan per term).
- *
- * Per-term scans running side by side contend badly on a big checkout: jmri (33k files rg sees, M1 Pro,
- * 2026-11-25), 13 terms = 8.25 s at SCAN_CONCURRENCY 4 (one scan alone ≈ 0.4 s, four at once ≈ 2.7 s),
- * vs 0.7 s for one `rg -l` carrying every term. That one pass lists the files containing ANY term — exactly
- * the union of the per-term lists, same .gitignore/binary/hidden rules — and each INDEXED candidate is
- * then read once and tested per term, so the per-term sets are the same as before.
- * `rg -o` attribution is NOT a substitute: multi-pattern matches are non-overlapping, so a term sharing
- * a character with its neighbour is hidden ("panelogix" reports `panel`, never `logix`).
- * COLDSTART_FIND_SCAN=perterm restores the per-term scans (A/B + escape hatch).
- */
-const COMBINED_SCAN_THREADS = 4;
-// ASCII only: the per-term test below is JS lowercase + substring, which matches rg -i's Unicode simple case
-// folding for ASCII needles once ſ (U+017F → s) and K (U+212A → k, handled by toLowerCase) are folded.
-const ASCII_TERM = /^[\x20-\x7e]+$/;
-function useCombinedScan(terms: readonly string[]): boolean {
-  return process.env['COLDSTART_FIND_SCAN'] !== 'perterm' && terms.length > 1 && terms.every((t) => ASCII_TERM.test(t));
-}
-const foldForMatch = (text: string): string => {
-  const low = text.toLowerCase();
-  return low.includes('ſ') ? low.replace(/ſ/g, 's') : low;
-};
-/** Decode the way rg searches: a UTF-16 BOM means UTF-16 (rg transcodes it), anything else is read as UTF-8. */
-function decodeLikeRg(buf: Buffer): string {
-  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return buf.toString('utf16le', 2);
-  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
-    const body = Buffer.from(buf.subarray(2, buf.length - (buf.length % 2))); // copy, even length, then BE → LE
-    return body.swap16().toString('utf16le');
-  }
-  return buf.toString('utf8');
-}
-
-/**
- * Which of `lowers` occur in an already-lowercased text, in ONE pass. Replaces one `includes()` per term: a term the
- * file lacks cost a full read of the file each, so 13 terms meant ~12 full scans per file (JMRI, 20.8k files /
- * 262 MB: 1252 ms → 485 ms, identical sets). Exact, not an approximation: the regex reports the leftmost match and
- * the scan restarts one char after each match START, so every position where any term begins is visited; at a
- * position the longest term wins (alternation is longest-first) and every shorter term that is its prefix is marked
- * with it ("codebase" also marks "code"). Stops once every term not in `skip` is found. Returns ascending indices.
- */
-export function makeTermMatcher(lowers: readonly string[]): (text: string, skip?: ReadonlySet<number>) => number[] {
-  const idxsOf = new Map<string, number[]>();
-  lowers.forEach((t, k) => { const a = idxsOf.get(t); if (a) a.push(k); else idxsOf.set(t, [k]); });
-  const always = idxsOf.get('') ?? []; // includes('') is always true
-  const distinct = [...idxsOf.keys()].filter((t) => t).sort((a, b) => b.length - a.length);
-  const marks = new Map<string, number[]>(); // matched text → every term index it proves present
-  for (const t of distinct) marks.set(t, distinct.filter((p) => t.startsWith(p)).flatMap((p) => idxsOf.get(p)!));
-  const re = distinct.length ? new RegExp(distinct.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g') : null;
-  return (text, skip) => {
-    const found = new Set<number>(always);
-    let need = 0;
-    for (let k = 0; k < lowers.length; k++) if (!found.has(k) && !skip?.has(k)) need++;
-    if (re && need > 0) {
-      re.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(text))) {
-        for (const k of marks.get(m[0])!) if (!found.has(k)) { found.add(k); if (!skip?.has(k)) need--; }
-        if (need === 0) break;
-        re.lastIndex = m.index + 1;
-      }
-    }
-    return [...found].sort((a, b) => a - b);
-  };
-}
-
-/** fileId → indices (into `lowers`) of the terms its body contains; null on rg SPAWN failure. `known(rel)` = term
- * indices the file already has from its path/symbol names: they add nothing to its term SET, so the body scan may
- * stop without proving them (it still reports them when it happens to see them). */
-function scanCombinedRg(rg: RgBinary, root: string, index: CodebaseIndex, lowers: readonly string[], known?: (rel: string) => ReadonlySet<number> | undefined): Promise<Map<string, number[]> | null> {
-  const match = makeTermMatcher(lowers);
-  const args = ['-l', '-i', '-F', '-j', String(COMBINED_SCAN_THREADS)];
-  for (const t of lowers) args.push('-e', t);
-  args.push('--', '.');
-  // STREAMED: each path is read + matched as rg prints it, so the Node pass runs while rg is still walking the repo
-  // instead of after it (rg -l alone ≈ 0.45 s on JMRI, idle time for Node when it waited for the whole list).
-  // Worker threads were measured and rejected 2026-11-30 (JMRI, 25 prompts): 1 worker slower, 2 workers -210 ms for
-  // +650 ms CPU, 3-4 no further gain (rg's walk + this thread's dispatch become the floor).
-  return new Promise((resolve) => {
-    const out = new Map<string, number[]>();
-    let buf = '';
-    let settled = false;
-    const onLine = (line: string): void => {
-      const rel = normalizeScanPath(line);
-      const file = rel ? index.files.get(rel) : undefined;
-      if (!file) return; // only indexed files count (same as add())
-      let text: string;
-      try { text = foldForMatch(decodeLikeRg(readFileSync(file.path))); } catch { return; }
-      const idxs = match(text, known?.(rel));
-      if (idxs.length) out.set(rel, idxs);
-    };
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawn(rg.bin, args, { cwd: root, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], ...(rg.argv0 ? { argv0: rg.argv0 } : {}) });
-    } catch { resolve(null); return; }
-    child.stdout!.setEncoding('utf8');
-    child.stdout!.on('data', (d: string) => {
-      buf += d;
-      let nl: number;
-      while ((nl = buf.indexOf('\n')) >= 0) { onLine(buf.slice(0, nl)); buf = buf.slice(nl + 1); }
-    });
-    // spawn-level failure (ENOENT/EACCES) → null, so the caller re-resolves the searcher (as before)
-    child.on('error', () => { if (!settled) { settled = true; resolve(null); } });
-    child.on('close', () => {
-      if (settled) return;
-      settled = true;
-      if (buf) onLine(buf);
-      resolve(out);
-    });
-  });
-}
-
-/** Map with a concurrency cap; results stay index-aligned with `items`. */
-async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    while (next < items.length) {
-      const i = next++;
-      out[i] = await fn(items[i]);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
-  return out;
-}
-
-/**
- * Build term-coverage per indexed file. External searchers run per-term; the
- * Node fallback reads each indexed file once and tests all terms together.
- * Only files present in the index count (restricts to indexed code files).
- */
-export async function collectCoverage(index: CodebaseIndex, root: string, terms: string[]): Promise<Map<string, Set<string>>> {
-  const coverage = new Map<string, Set<string>>();
-  const add = (rel: string, term: string): void => {
-    if (!index.files.has(rel)) return;
-    let s = coverage.get(rel);
-    if (!s) { s = new Set(); coverage.set(rel, s); }
-    s.add(term);
-  };
-
-  const lowers = terms.map((t) => t.toLowerCase());
-
-  // (B) is index-only, so it is computed first: a term a file already has by path/symbol name needs no body proof
-  // (the body scan below may stop without it). It is still ADDED after (A), as before.
-  const folded = lowers.map(foldSep);
-  const nameHits = new Map<string, Set<number>>();
-  for (const [rel, file] of index.files.entries()) {
-    const fpath = foldSep(rel.toLowerCase());
-    for (let i = 0; i < terms.length; i++) {
-      const t = folded[i];
-      if (fpath.includes(t) || foldedNames(file).some((n) => n.includes(t))) {
-        let s = nameHits.get(rel);
-        if (!s) { s = new Set(); nameHits.set(rel, s); }
-        s.add(i);
-      }
-    }
-  }
-  const known = (rel: string): ReadonlySet<number> | undefined => nameHits.get(rel);
-
-  // (A) body-content matches — what grep sees.
-  let searcher = pickSearcher(root);
-  // false = the persisted rg failed to SPAWN (vanished); nothing has been added yet in that case
-  const scanOnce = async (s: Exclude<Searcher, { kind: 'node' }>): Promise<boolean> => {
-    if (s.kind === 'rg' && useCombinedScan(terms)) {
-      const hit = await scanCombinedRg(s.rg, root, index, lowers, known);
-      if (!hit) return false;
-      for (const [rel, idxs] of hit) for (const k of idxs) add(rel, terms[k]);
-      return true;
-    }
-    // per-term scans run concurrently (capped)
-    const results = await mapLimit(terms, SCAN_CONCURRENCY, (t) => listFilesExternal(s, root, t));
-    if (s.kind === 'rg' && results.some((r) => r === null)) return false;
-    for (let i = 0; i < terms.length; i++) {
-      for (const rel of results[i] ?? []) add(rel, terms[i]);
-    }
-    return true;
-  };
-  if (searcher.kind !== 'node' && !(await scanOnce(searcher))) {
-    // The persisted rg vanished (app uninstalled, binary moved). Drop the
-    // record, re-resolve the whole chain once, and rerun the scan. A second
-    // failure leaves the body lane empty (name/path matches only), as before.
-    invalidateRg();
-    _searcher = null;
-    searcher = pickSearcher(root);
-    if (searcher.kind !== 'node') await scanOnce(searcher);
-  }
-  if (searcher.kind === 'node') {
-    // Pure-Node fallback: one read per indexed file, all terms tested at once.
-    const match = makeTermMatcher(lowers);
-    for (const [rel, file] of index.files.entries()) {
-      let text: string;
-      try { text = readFileSync(file.path, 'utf8').toLowerCase(); } catch { continue; }
-      for (const i of match(text, known(rel))) add(rel, terms[i]);
-    }
-  }
-
-  // (B) name/path/symbol matches — the signal grep CANNOT see. A file whose
-  // distinguishing token is its own filename (e.g. 11726_join_tile_nodegroup.py)
-  // or a declared symbol name is invisible to a body-content grep; without this
-  // it sinks into a wall of equal-coverage lookalikes. This restores the
-  // declared-name index that the two-tool GO surface ranked on.
-  // Separator-folded: `spatial-view` must hit `spatial_view_…filter.py`. Computed above (nameHits).
-  for (const [rel, idxs] of nameHits) for (const i of [...idxs].sort((a, b) => a - b)) add(rel, terms[i]);
-  return coverage;
 }
 
 /** Per-term document frequency over the candidate set (how many candidate files contain each term).
@@ -727,6 +410,25 @@ export interface FileRanking {
   rerankW: number;
 }
 
+/**
+ * The Rust ranking for `rawQuery`, from the SAME cache generation `index` was loaded from. The ranker reads the cache
+ * itself (so the CLI can start it before loading the index, prestartRank); if the keeper saved in between, the two
+ * disagree on the file set, so the ranking is redone against the current cache (a save every ~5 s at most, so one
+ * retry settles it). Paths missing from the index are dropped as a last guard: a path the page can't look up would crash it.
+ */
+async function rankNative(index: CodebaseIndex, root: string, rawQuery: string): Promise<NativeRanking> {
+  const src = cacheSource.get(index);
+  if (!src) throw new Error('coldstart find: this index has no on-disk cache to rank from (the find ranker reads the keeper\'s cache)');
+  let r: NativeRanking | null = (await takePrestarted(src.dir, rawQuery)?.catch(() => null)) ?? null;
+  for (let attempt = 0; attempt < 3 && (!r || r.generation !== src.gen); attempt++) {
+    r = await nativeRank(root, src.dir, rawQuery);
+  }
+  if (!r || 'empty' in r) return r!;
+  if (r.ranked.every(([rel]) => index.files.has(rel))) return r;
+  const ranked = r.ranked.filter(([rel]) => index.files.has(rel));
+  return ranked.length ? { ...r, ranked } : { empty: 'no-match', terms: r.terms, generation: r.generation };
+}
+
 export async function rankFiles(index: CodebaseIndex, root: string, rawQuery: string, opts: FindOpts = {}): Promise<FileRanking | { empty: 'no-terms' | 'no-match'; terms: string[] }> {
   const terms = parseTerms(rawQuery);
   if (terms.length === 0) return { empty: 'no-terms', terms };
@@ -737,10 +439,11 @@ export async function rankFiles(index: CodebaseIndex, root: string, rawQuery: st
     ? prefetchQueryVec(opts.embedQuery ?? rawQuery, Math.max(opts.rerankBudgetMs ?? 300, 2500))
     : undefined;
 
-  // 1. grep-recall: term → indexed files, accumulate distinct-term coverage.
-  const coverage = await collectCoverage(index, root, terms);
-
-  if (coverage.size === 0) return { empty: 'no-match', terms };
+  // 1. grep-recall + lexical rank, in Rust (crates/find): every term's body/path/symbol-name coverage per indexed file,
+  // ordered by the score below. The score is still computed here for the page and the re-rank's lexical positions.
+  const nr = await rankNative(index, root, rawQuery);
+  if ('empty' in nr) return { empty: nr.empty, terms: nr.terms };
+  const coverage = new Map(nr.ranked);
 
   const df = docFreq(coverage, terms);
   const nFiles = index.files.size;
@@ -781,11 +484,9 @@ export async function rankFiles(index: CodebaseIndex, root: string, rawQuery: st
     return v;
   };
 
-  // rank: relevance score desc, then path (stable). importedBy dropped — centrality was the hub trap.
-  let ranked = [...coverage.entries()].sort((a, b) => {
-    const d = score(b[0]) - score(a[0]);
-    return d !== 0 ? d : a[0].localeCompare(b[0]);
-  });
+  // rank: relevance score desc, then path (stable) — Rust's order, which is exactly this sort (tests/native-rank.test.ts).
+  // importedBy dropped — centrality was the hub trap.
+  let ranked = nr.ranked;
 
   // Embedding re-rank of the top 25 (src/embedder/rerank.ts): prose-shaped agent queries, or prompt-time injection
   // (embedQuery). Needs the embedder opt-in; anything missing → null → today's order, untouched.

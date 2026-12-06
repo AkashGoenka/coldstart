@@ -10,6 +10,12 @@
 export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-wasip1'
 
 /**
+ * `rank` over `terms` taken literally (no term parsing: phrases, dots and short terms are kept), same output. For the
+ * keeper's absence-note re-check, which needs the files containing each stored term, not a parsed query.
+ */
+export declare function coverage(root: string, cacheDir: string, terms: Array<string>, cacheVersion: string, threads?: number | undefined | null): Promise<unknown>
+
+/**
  * Rank the indexed files of `root` for `query`, reading the keeper's cache in `cache_dir` (the repo's dir). Runs on the
  * libuv thread pool; the body scan uses `threads` walker threads (default 4: measured fastest on JMRI, 8 is slower).
  */

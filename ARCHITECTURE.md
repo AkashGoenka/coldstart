@@ -75,16 +75,9 @@ Accepted blind spots: an edit preserving both mtime and size is invisible to the
 
 ---
 
-## Recall engine — which ripgrep runs `find`'s scan (`src/server/searcher.ts`)
+## Recall engine — `find`'s ranking in Rust (`crates/find`, `src/server/native-rank.ts`)
 
-`find`'s repo-wide name-reference pass is a per-term scan; its speed decides whether `find` competes with raw grep. Resolution order, fastest first:
-
-1. `COLDSTART_RG` env var — explicit override, never second-guessed
-2. `rg` on PATH
-3. bundled `@vscode/ripgrep` (regular dependency, registry-only, no install scripts)
-4. editor-app copies — VS Code / Cursor ship a ripgrep inside the app bundle; the Claude Code binary *is* ripgrep when invoked with `argv0=rg`
-
-Every candidate must answer `--version` with `ripgrep ...` before it wins. The winner is persisted in `~/.coldstart/searcher.json` (machine-global); later runs revalidate with a stat instead of re-probing, and a scan-time spawn failure invalidates and re-resolves once. No ripgrep at all → `git grep` → `grep` → pure-Node scan. Scans run single-threaded per term (`-j2` overall) — measured faster than thread fan-out for this workload, and it keeps `find` from stealing cores from the agent.
+`find`'s repo-wide scan (every term over every file body, plus the name/path/symbol channels), its score and its sort run in one native module built with napi-rs, prebuilt for every supported platform and shipped inside the npm package under `native/`. Walk and match are ripgrep's own crates (`ignore`, `grep-searcher`), so the file set follows ripgrep's rules (.gitignore, hidden, binary). It reads the keeper's cache itself (paths + symbol names), so the CLI readers start it before loading the index and overlap the two (JMRI: ~725 → ~375 ms per fresh `find`). There is no fallback: a missing binary is a clear error.
 
 ---
 

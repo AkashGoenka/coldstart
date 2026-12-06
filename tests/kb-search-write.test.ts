@@ -9,6 +9,8 @@ import { hashFile } from '../src/kb/freshness.js';
 import { appendRecord } from '../src/kb/raw-log.js';
 import { buildKbNotesIndex } from '../src/kb/notes-index.js';
 import type { CodebaseIndex } from '../src/types.js';
+import { buildIndex } from '../src/index.js';
+import { saveCachedIndex, cacheSource } from '../src/cache/disk-cache.js';
 
 let root: string;
 
@@ -17,15 +19,21 @@ beforeEach(() => {
 });
 afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(`${root}.cache`, { recursive: true, force: true });
 });
 
-/** Minimal index stub — just what lane 2 (symbols/paths) and coverage need. */
-function fakeIndex(files: Record<string, string[]>): CodebaseIndex {
+/** Minimal index stub — just what lane 2 (symbols/paths) needs — backed by a real saved cache of `root` as it is now:
+ *  the absence re-check scans in Rust over the cache's file set (cacheSource), like the keeper's index. */
+async function fakeIndex(files: Record<string, string[]>): Promise<CodebaseIndex> {
   const map = new Map<string, { path: string; symbols: { name: string }[] }>();
   for (const [rel, syms] of Object.entries(files)) {
     map.set(rel, { path: path.join(root, rel), symbols: syms.map((name) => ({ name })) });
   }
-  return { rootDir: root, files: map } as unknown as CodebaseIndex;
+  const index = { rootDir: root, files: map } as unknown as CodebaseIndex;
+  const real = await buildIndex(root, [], [], true);
+  await saveCachedIndex(real, `${root}.cache`);
+  cacheSource.set(index, cacheSource.get(real)!);
+  return index;
 }
 
 function writeRepoFile(rel: string, content: string): void {
@@ -164,7 +172,7 @@ describe('kb search', () => {
       summary: 'ORM for graphs.',
       anchors: [{ path: 'app/models/graph.py' }],
     });
-    const notesIndex = await buildKbNotesIndex(fakeIndex({ 'app/models/graph.py': ['TileHelperRegistry'] }), root);
+    const notesIndex = await buildKbNotesIndex(await fakeIndex({ 'app/models/graph.py': ['TileHelperRegistry'] }), root);
     expect(notesIndex.anchors['app/models/graph.py']).toEqual(['TileHelperRegistry']);
     const withKb = await kbSearch(root, 'TileHelperRegistry', { notesIndex });
     expect(withKb.hits.map((h) => h.note.id)).toContain('graph-file-note');
@@ -209,7 +217,7 @@ describe('kb search', () => {
       body: 'Searched for rate limit middleware; none exists.',
       scope: { terms: ['ratelimit_middleware'] },
     });
-    const index = fakeIndex({ 'src/main.ts': [] });
+    const index = await fakeIndex({ 'src/main.ts': [] });
     const holdsKb = await buildKbNotesIndex(index, root);
     const holds = await kbSearch(root, 'rate limiting', { notesIndex: holdsKb });
     expect(holds.hits[0].absence).toContain('absence holds');
