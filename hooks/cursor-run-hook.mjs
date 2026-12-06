@@ -34,6 +34,7 @@
  *                         {permission:"deny",...} or a postToolUse {additional_context})
  */
 
+import { exitAfterFlush } from "./exit-after-flush.mjs";
 import { homedir } from "node:os";
 import { resolve, join } from "node:path";
 import { existsSync, mkdirSync, appendFileSync } from "node:fs";
@@ -125,5 +126,5 @@ export async function runHook(handler) {
     logError(e);
     // Swallow: no stdout means no hook decision → the tool is not blocked.
   }
-  process.exit(0);
+  exitAfterFlush();
 }
