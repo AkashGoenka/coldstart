@@ -386,6 +386,9 @@ export interface FindOpts {
   embedQuery?: string;
   cacheDir?: string;
   rerankBudgetMs?: number;
+  /** the re-rank's query vector, requested by the caller before it even had the index (prompt-time recall); used
+   *  instead of requesting it here. Must be the vector of `embedQuery ?? rawQuery`. */
+  queryVec?: Promise<Float32Array | null>;
   /** reuse a ranking already computed for this query (prompt-time recall ranked files first) — no second scan */
   ranking?: FileRanking;
   /** blocks-only mode (prompt-time recall): render find's top-file block (▸ header, Role, Read, Wired, Summary or
@@ -406,6 +409,8 @@ export interface FileRanking {
   idf: (t: string) => number;
   score: (rel: string) => number;
   ranked: [string, Set<string>][];
+  /** `ranked` before the embedding re-rank: the lexical order (score desc, then path), as Rust returned it */
+  lexRanked: readonly [string, Set<string>][];
   rr: RerankResult | null;
   rerankW: number;
 }
@@ -436,7 +441,7 @@ export async function rankFiles(index: CodebaseIndex, root: string, rawQuery: st
   // following it. Same vector, same order; COLDSTART_RETRIEVE_SERIAL=1 restores ask-after-scan (A/B).
   const rerankW = opts.embedQuery !== undefined ? W_PROMPT : queryShape(rawQuery) === 'prose' ? W_PROSE : 0;
   const queryVec = rerankW > 0 && !embedderDisabled() && process.env['COLDSTART_RETRIEVE_SERIAL'] !== '1'
-    ? prefetchQueryVec(opts.embedQuery ?? rawQuery, Math.max(opts.rerankBudgetMs ?? 300, 2500))
+    ? opts.queryVec ?? prefetchQueryVec(opts.embedQuery ?? rawQuery, Math.max(opts.rerankBudgetMs ?? 300, 2500))
     : undefined;
 
   // 1. grep-recall + lexical rank, in Rust (crates/find): every term's body/path/symbol-name coverage per indexed file,
@@ -496,7 +501,7 @@ export async function rankFiles(index: CodebaseIndex, root: string, rawQuery: st
       })
     : null;
   if (rr) ranked = applyOrder(ranked, ([rel]) => rel, rr.order);
-  return { terms, coverage, df, nFiles, lterms, flterms, rareTerms, idf, score, ranked, rr, rerankW };
+  return { terms, coverage, df, nFiles, lterms, flterms, rareTerms, idf, score, ranked, lexRanked: nr.ranked, rr, rerankW };
 }
 
 // ---------------------------------------------------------------------------

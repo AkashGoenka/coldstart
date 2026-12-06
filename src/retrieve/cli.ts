@@ -10,6 +10,7 @@
  * off a Claude Code transcript, the way the recall gate reads them.
  */
 import { existsSync, readFileSync } from 'node:fs';
+import type { CodebaseIndex } from '../types.js';
 import { resolve } from 'node:path';
 import { getCacheDir } from '../cache/disk-cache.js';
 import { ensureKeeper } from '../keeper.js';
@@ -90,8 +91,9 @@ export async function runRecallCli(buildIndex: BuildFn): Promise<number> {
   try { req = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { err('recall: bad JSON on stdin'); return 1; }
   if (!req?.prompt) { process.stdout.write('{}\n'); return 0; }
   const root = resolve(String(req.root ?? '.'));
-  let index = null;
-  // files ride only on a first prompt (orientMoment): a follow-up never pays for the index load
+  let index: Promise<CodebaseIndex | null> | null = null;
+  // files ride only on a first prompt (orientMoment): a follow-up never pays for the index load. The load is NOT
+  // awaited here: recall() gets the promise, so the notes' and files' daemon round trips overlap it.
   if (wantsFiles(req.prompt) && orientMoment(promptContext(req.prompt, req.memory))) {
     const load = (async () => {
       await ensureKeeper(root);
@@ -100,7 +102,7 @@ export async function runRecallCli(buildIndex: BuildFn): Promise<number> {
       if (q && !q.skip) prestartRank(root, getCacheDir(root), q.query);
       return getIndex(root, undefined, buildIndex, 'find');
     })().catch(() => null);
-    index = await Promise.race([load, new Promise<null>((res) => setTimeout(() => res(null), INDEX_DEADLINE_MS).unref?.())]);
+    index = Promise.race([load, new Promise<null>((res) => setTimeout(() => res(null), INDEX_DEADLINE_MS).unref?.())]);
   }
   const r = await recall(root, index, { ...req, host: req.host ?? 'claude' });
   process.stdout.write(JSON.stringify(r) + '\n');

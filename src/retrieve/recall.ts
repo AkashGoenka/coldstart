@@ -28,7 +28,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CodebaseIndex } from '../types.js';
 import { isVendorOrMinified } from '../indexer/vendor.js';
-import { retrieve, prevExchange, rankingOf, type RetrieveResult } from './index.js';
+import { retrieve, prevExchange, rankingOf, type RetrieveResult, type IndexArg } from './index.js';
 import { buildRichPage } from '../server/find.js';
 import { kbSearch, renderCompactPage } from '../kb/search.js';
 import { notebookExists, logMetric } from '../kb/store.js';
@@ -226,7 +226,7 @@ function filesBlockLines(r: RetrieveResult, index: CodebaseIndex): string {
 /** Files can be shown for this prompt at all (embedder installed, not a slash command). */
 export const wantsFiles = (prompt: string): boolean => !embedderDisabled() && !/^\/[\w:-]+(\s|$)/.test(cleanPrompt(prompt).trim());
 
-export async function recall(root: string, index: CodebaseIndex | null, req: RecallRequest): Promise<RecallResult> {
+export async function recall(root: string, indexArg: IndexArg, req: RecallRequest): Promise<RecallResult> {
   const t0 = Date.now();
   const mem = req.memory ?? { prompts: 0, history: [], hinted: [] };
   const empty = (why: string): RecallResult => ({
@@ -258,12 +258,13 @@ export async function recall(root: string, index: CodebaseIndex | null, req: Rec
   const seen = [...new Set([...(req.seen ?? []), ...shownInTx])];
 
   // A terse follow-up is silent whatever ranks: skip the engine (no embed, no index).
-  const r = pc.prompts > 0 && pc.terse ? null : await retrieve(root, index, {
+  const r = pc.prompts > 0 && pc.terse ? null : await retrieve(root, indexArg, {
     text, mode: 'prompt', prev: tx ? prevExchange(text, tx.turns) : undefined,
     shownNotes: seen, maxNotes: hasNb ? (req.maxNotes ?? RECALL_MAX_NOTES) : 0, maxFiles: req.maxFiles ?? RECALL_MAX_FILES,
     coldWaitMs: 2500, embedBudgetMs: 2500,
   });
 
+  const index = await indexArg; // still loading when retrieve started (the recall CLI's first prompt)
   const nowTs = new Date().toISOString();
   const candidates: RecallCandidate[] = (r?.notes ?? []).map((n, i) => ({
     id: n.id, title: n.title, type: n.type, rank: i + 1, score: n.score, ...(n.raw !== undefined ? { raw: n.raw } : {}), source: n.source,

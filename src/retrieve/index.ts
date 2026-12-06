@@ -25,6 +25,7 @@ import { stampAnchors, anchorsAllMissing } from '../kb/freshness.js';
 import { NOTES_REL } from '../kb/raw-log.js';
 import { kbSearch } from '../kb/search.js';
 import { rankFiles, type FileRanking } from '../server/find.js';
+import { prefetchQueryVec } from '../embedder/rerank.js';
 import { isVendorOrMinified } from '../indexer/vendor.js';
 import { embedderDisabled, embedderOff, embedTexts, ensureEmbedder, notifyEmbedder, repoCacheDir, waitForEmbedder } from '../../hooks/embed-client.mjs';
 import { TOKEN_CAPS } from '../../hooks/embed-recipe.mjs';
@@ -183,7 +184,7 @@ export function promptFileQuery(text: string | null): { skip: true; terms: strin
   return r.skip ? { skip: true, terms: r.terms } : { skip: false, query: r.terms.slice(0, 40).join(' ') };
 }
 
-async function retrieveFiles(index: CodebaseIndex, root: string, req: RetrieveRequest, cacheDir: string): Promise<{ terms: string[]; files: RetrievedFile[]; state: RetrieveResult['state']['files']; ranking?: FileRanking }> {
+async function retrieveFiles(index: CodebaseIndex, root: string, req: RetrieveRequest, cacheDir: string, queryVec?: Promise<Float32Array | null>): Promise<{ terms: string[]; files: RetrievedFile[]; state: RetrieveResult['state']['files']; ranking?: FileRanking }> {
   const max = req.maxFiles ?? 3;
   const shown = new Set(req.shownFiles ?? []);
   const q = promptFileQuery(req.mode === 'prompt' ? req.text : null);
@@ -191,11 +192,13 @@ async function retrieveFiles(index: CodebaseIndex, root: string, req: RetrieveRe
   const terms = q ? q.query : req.text;
   const fr = await rankFiles(index, root, terms, {
     ...(req.mode === 'prompt' ? { embedQuery: req.text } : {}),
-    cacheDir, rerankBudgetMs: req.embedBudgetMs ?? 800,
+    cacheDir, rerankBudgetMs: req.embedBudgetMs ?? 800, ...(queryVec ? { queryVec } : {}),
   });
   if ('empty' in fr) return { terms: fr.terms, files: [], state: { ranker: 'none', reason: fr.empty } };
   const lexPos = new Map<string, number>();
-  [...fr.ranked].sort((a, b) => fr.score(b[0]) - fr.score(a[0]) || a[0].localeCompare(b[0])).forEach(([rel], i) => lexPos.set(rel, i + 1));
+  // Rust's order IS the score-then-path sort (tests/native-rank.test.ts); re-sorting here scored every ranked file
+  // (7-16k on JMRI) for 50-125 ms per first prompt, to place the 3 shown ones
+  fr.lexRanked.forEach(([rel], i) => lexPos.set(rel, i + 1));
   const files = fr.ranked
     .map(([rel]) => rel)
     // prompt mode hides .md: broad docs (CHANGELOG, CLAUDE.md) match any prose prompt's nouns and crowd out code
@@ -216,8 +219,12 @@ async function retrieveFiles(index: CodebaseIndex, root: string, req: RetrieveRe
  *  without a second scan. A side table, not a field: RetrieveResult is printed as JSON (`retrieve --json`). */
 export const rankingOf = new WeakMap<RetrieveResult, FileRanking>();
 
-/** Notes + files for one text. `index` = the loaded code index (null → no files, e.g. no cache yet). */
-export async function retrieve(root: string, index: CodebaseIndex | null, req: RetrieveRequest): Promise<RetrieveResult> {
+/** The code index, or a promise of it: a caller still loading the index (prompt-time recall) passes the promise, so
+ *  the notes and the files' query vector go to the daemon while the index loads instead of after it. */
+export type IndexArg = CodebaseIndex | null | Promise<CodebaseIndex | null>;
+
+/** Notes + files for one text. `index` = the code index (null → no files, e.g. no cache yet). */
+export async function retrieve(root: string, index: IndexArg, req: RetrieveRequest): Promise<RetrieveResult> {
   const t0 = Date.now();
   const cacheDir = req.cacheDir ?? repoCacheDir(root);
   const nq = notesQuery(req);
@@ -225,11 +232,20 @@ export async function retrieve(root: string, index: CodebaseIndex | null, req: R
   // the files' scan works, instead of before it. On a cold daemon the notes call still spawns it first, and the files'
   // re-rank asks again if its early request found no daemon. COLDSTART_RETRIEVE_SERIAL=1 = notes, then files (A/B).
   const timed = async <T>(p: () => Promise<T>): Promise<[T, number]> => { const s = Date.now(); const v = await p(); return [v, Date.now() - s]; };
+  // Both daemon round trips start before the index is awaited: the files' re-rank vector is asked here, with the same
+  // text and budget rankFiles would use, only when files will be ranked (an index is coming, the prompt has terms).
+  const serial = process.env['COLDSTART_RETRIEVE_SERIAL'] === '1';
+  const fq = req.mode === 'prompt' ? promptFileQuery(req.text) : null;
+  const queryVec = index && fq && !fq.skip && !embedderDisabled() && !serial
+    ? prefetchQueryVec(req.text, Math.max(req.embedBudgetMs ?? 800, 2500)) : undefined;
   const notesP = timed(() => retrieveNotes(root, req, nq, cacheDir));
-  if (process.env['COLDSTART_RETRIEVE_SERIAL'] === '1') await notesP;
-  const filesP = timed(async () => index
-    ? retrieveFiles(index, root, req, cacheDir)
-    : { terms: [] as string[], files: [] as RetrievedFile[], state: { ranker: 'none' as const, reason: 'no-index' } as RetrieveResult['state']['files'] });
+  if (serial) await notesP;
+  const filesP = timed(async () => {
+    const idx = await index;
+    return idx
+      ? retrieveFiles(idx, root, req, cacheDir, queryVec)
+      : { terms: [] as string[], files: [] as RetrievedFile[], state: { ranker: 'none' as const, reason: 'no-index' } as RetrieveResult['state']['files'] };
+  });
   const [[n, msN], [f, msF]] = await Promise.all([notesP, filesP]);
   const res: RetrieveResult = {
     mode: req.mode,
