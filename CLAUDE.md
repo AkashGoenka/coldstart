@@ -8,7 +8,7 @@ Lightweight navigation layer for AI agents. Answers one question: which files ar
 
 **Second background process: the embedder daemon** (`hooks/embedder-daemon.mjs`), ONE per machine for every repo. It is lazy-spawned and exits after 90 min idle. It holds a local EmbeddingGemma 2 q4 model and is the single writer of each repo's vector store (inside that repo's index cache). Notes and file sketches are embedded in the background; `find`, `kb search` and the recall hook rank by meaning through the one retrieval engine in `src/retrieve/`. **Everything works without it:** no daemon, a slow daemon or the off switch (`COLDSTART_EMBEDDER=0`, `init --no-embedder`, machine-wide) falls back to BM25 / plain find ranking, and no surface waits on it. Inspect it with `coldstart embed status`.
 
-**Index pipeline:** walk → parse (web-tree-sitter WASM, 15 grammars vendored in `vendor/wasm/`, no native deps) → resolve imports → build graph (incl. cross-file call edges) → save cache.
+**Index pipeline:** walk → parse (web-tree-sitter WASM, 15 grammars vendored in `vendor/wasm/`, no native deps; `find`'s ranker is the one native module, see below) → resolve imports → build graph (incl. cross-file call edges) → save cache.
 
 **Rules that bite anywhere:**
 - `hooks/regex-engine.mjs` MUST be the first import of `src/index.ts` and of every hook script `init` wires (`tests/regex-engine.test.ts`).

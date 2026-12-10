@@ -56,7 +56,7 @@ Everything runs on your machine: no API key, no hosted service, no LLM calls fro
 
 ## Get started
 
-Requires Node.js 18+.
+Requires Node.js 18+ on macOS (arm64, x64), Linux (x64, arm64; glibc or musl) or Windows (x64, arm64). `find` ranks in a native module prebuilt for exactly these platforms.
 
 ```bash
 npm install -g @cstart/coldstart
