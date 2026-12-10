@@ -47,9 +47,14 @@ export type SymbolEdgeType = 'calls' | 'extends' | 'implements' | 'exports';
 
 /** A call site: a callee name (post-resolution, may be a symbolId) and the line in the caller where it appears.
  *  line === 0 means the line is unknown (older index, or an extractor that has not yet been backfilled). */
+/** How a call names its receiver: `foo()` (bare), `self.foo()` / `this.foo()` (self), `obj.foo()` (other). */
+export type CallRecv = 'bare' | 'self' | 'other';
+
 export interface CallSite {
   name: string;
   line: number;
+  /** Extractor-internal (Python/Ruby/Java): stripped by qualifyLocalCalls before the parse result leaves the extractor. */
+  recv?: CallRecv;
 }
 
 export interface SymbolNode {

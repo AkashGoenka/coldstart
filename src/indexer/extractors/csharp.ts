@@ -1,4 +1,5 @@
-import type { SymbolNode, CallSite } from '../../types.js';
+import type { SymbolNode } from '../../types.js';
+import { addCall, callsFromCollector, qualifyLocalCalls, type CallCollector } from './local-calls.js';
 import { childrenOfType, firstChildOfType } from './node-helpers.js';
 import { makeParser } from './parser-factory.js';
 
@@ -19,24 +20,21 @@ function hasPublicModifier(node: TSNode): boolean {
   );
 }
 
-/** Recursively walk a node and collect invocation_expression callee names + first-seen line. */
-function collectCalls(node: TSNode, results: Map<string, number>): void {
+/** Collect invocation_expression callee names + first-seen line.
+ *  recv: `Foo()` → 'bare' (implicit this); `this.Foo()` → 'self'; else 'other'. */
+function collectCalls(node: TSNode, results: CallCollector): void {
   if (node.type === 'invocation_expression') {
     // invocation_expression: field('function', identifier | member_access_expression) field('arguments', ...)
     const funcNode = node.childForFieldName('function');
-    if (funcNode) {
-      let methodName: string | undefined;
-      if (funcNode.type === 'identifier') {
-        // Bare call: DoSomething()
-        methodName = funcNode.text;
-      } else if (funcNode.type === 'member_access_expression') {
-        // Member call: obj.Method() — use field 'name' for the method name
-        const nameNode = funcNode.childForFieldName('name');
-        if (nameNode) methodName = nameNode.text;
-      }
-      if (methodName && !results.has(methodName)) {
-        results.set(methodName, node.startPosition.row + 1);
-      }
+    const line = node.startPosition.row + 1;
+    if (funcNode?.type === 'identifier') {
+      addCall(results, funcNode.text, line, 'bare');
+    } else if (funcNode?.type === 'member_access_expression') {
+      // Member call: obj.Method() — use field 'name' for the method name
+      const nameNode = funcNode.childForFieldName('name');
+      const expr = funcNode.childForFieldName('expression');
+      const isSelf = expr?.type === 'this_expression' || expr?.type === 'this';
+      if (nameNode) addCall(results, nameNode.text, line, isSelf ? 'self' : 'other');
     }
   }
   for (const child of node.namedChildren) {
@@ -44,14 +42,9 @@ function collectCalls(node: TSNode, results: Map<string, number>): void {
   }
 }
 
-function callsFromMap(calls: Map<string, number>, exclude?: string): CallSite[] {
-  const out: CallSite[] = [];
-  for (const [name, line] of calls) {
-    if (exclude && name === exclude) continue;
-    out.push({ name, line });
-  }
-  return out;
-}
+// Same-file calls: implicit-this `M()` / `this.M()` → this class's method. See local-calls.ts.
+const CS_LOCAL_CALLS = { bareInClass: true, bareOuterClasses: true, exactRecv: new Set(['bare'] as const) };
+
 
 // ---------------------------------------------------------------------------
 // Result type
@@ -183,7 +176,7 @@ function extractTypeSymbols(
           .filter((c: TSNode) => c.type === 'identifier');
         const mName = identsBefore[identsBefore.length - 1];
         if (!mName) continue;
-        const calls = new Map<string, number>();
+        const calls: CallCollector = new Map();
         const methodBody = firstChildOfType(child, 'block');
         if (methodBody) collectCalls(methodBody, calls);
         members.push({
@@ -193,14 +186,14 @@ function extractTypeSymbols(
           startLine: child.startPosition.row + 1,
           endLine: child.endPosition.row + 1,
           isExported: mPub,
-          calls: callsFromMap(calls, mName.text),
+          calls: callsFromCollector(calls, mName.text),
           implementsNames: [],
         });
       } else if (child.type === 'constructor_declaration') {
         const mPub = hasPublicModifier(child);
         const mName = firstChildOfType(child, 'identifier');
         if (!mName) continue;
-        const calls = new Map<string, number>();
+        const calls: CallCollector = new Map();
         const ctorBody = firstChildOfType(child, 'block');
         if (ctorBody) collectCalls(ctorBody, calls);
         members.push({
@@ -210,7 +203,7 @@ function extractTypeSymbols(
           startLine: child.startPosition.row + 1,
           endLine: child.endPosition.row + 1,
           isExported: mPub,
-          calls: callsFromMap(calls),
+          calls: callsFromCollector(calls),
           implementsNames: [],
         });
       }
@@ -375,7 +368,7 @@ export function parseCSharpContent(
     imports: [...new Set(imports)],
     exports: [...new Set(exports)],
     hasDefaultExport: false,
-    symbols,
+    symbols: qualifyLocalCalls(symbols, CS_LOCAL_CALLS),
     partialDeclarations: partialDeclarations.length > 0 ? partialDeclarations : undefined,
     packageName,
   };

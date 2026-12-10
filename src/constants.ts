@@ -139,7 +139,9 @@ export function isUnderExcludedDir(relPath: string): boolean {
 // 18.1.0: generation-prefixed segments (g<N>-*) + gen in meta.json. Bumped so
 // no pre-generation cache survives — removes the mixed-format sweep window
 // entirely (18.0.0 never shipped beyond dev machines).
-export const CACHE_VERSION = "18.1.0";
+// 18.2.0: Python/Ruby/Java same-file calls qualified to "fileId#Class.method"
+// (local-calls.ts) — format unchanged, bumped so old caches rebuild with the edges.
+export const CACHE_VERSION = "18.2.0";
 
 // Incremental patch threshold: if <= this many files changed, patch in place.
 // Above this, trigger a full rebuild. Relative to repo size — patching is

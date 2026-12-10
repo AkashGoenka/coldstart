@@ -1,4 +1,5 @@
-import type { SymbolNode, CallSite } from '../../types.js';
+import type { SymbolNode } from '../../types.js';
+import { addCall, callsFromCollector, qualifyLocalCalls, type CallCollector } from './local-calls.js';
 import { firstChildOfType } from './node-helpers.js';
 import { makeParser } from './parser-factory.js';
 
@@ -11,31 +12,22 @@ const getParser = makeParser({ vendored: 'tree-sitter-kotlin.wasm' });
 // Node helpers
 // ---------------------------------------------------------------------------
 
-/** Recursively walk a node and collect call_expression callee names + first-seen line.
- *
- * Kotlin call_expression shapes:
- *   - Simple call:   simple_identifier  call_suffix
- *                    e.g. verifyPassword(...)  → name = "verifyPassword"
- *   - Member call:   navigation_expression  call_suffix
- *                    navigation_expression = receiver  navigation_suffix(.methodName)
- *                    e.g. tokenService.sign(...) → name = "sign"
- */
-function collectCalls(node: TSNode, results: Map<string, number>): void {
+/** Collect call_expression callee names + first-seen line.
+ *  recv: `foo()` → 'bare' (implicit this or top-level); `this.foo()` → 'self'; else 'other'. */
+function collectCalls(node: TSNode, results: CallCollector): void {
   if (node.type === 'call_expression') {
     const callee = node.namedChildren[0];
-    let name: string | undefined;
+    const line = node.startPosition.row + 1;
     if (callee?.type === 'simple_identifier') {
-      name = callee.text;
+      addCall(results, callee.text, line, 'bare');
     } else if (callee?.type === 'navigation_expression') {
       // last named child of navigation_expression is navigation_suffix
       const suffix = callee.namedChildren[callee.namedChildren.length - 1];
       if (suffix?.type === 'navigation_suffix') {
         const id = suffix.namedChildren.find((c: TSNode) => c.type === 'simple_identifier');
-        if (id) name = id.text;
+        const recvNode = callee.namedChildren[0];
+        if (id) addCall(results, id.text, line, recvNode?.type === 'this_expression' ? 'self' : 'other');
       }
-    }
-    if (name && !results.has(name)) {
-      results.set(name, node.startPosition.row + 1);
     }
   }
   for (const child of node.namedChildren) {
@@ -43,14 +35,10 @@ function collectCalls(node: TSNode, results: Map<string, number>): void {
   }
 }
 
-function callsFromMap(calls: Map<string, number>, exclude?: string): CallSite[] {
-  const out: CallSite[] = [];
-  for (const [name, line] of calls) {
-    if (exclude && name === exclude) continue;
-    out.push({ name, line });
-  }
-  return out;
-}
+// Same-file calls: implicit-this `m()` / `this.m()` → this class's method, else a
+// top-level function here. See local-calls.ts.
+const KT_LOCAL_CALLS = { bareInClass: true, bareOuterClasses: true, exactRecv: new Set(['bare'] as const) };
+
 
 /** In Kotlin, declarations are public by default unless explicitly private/protected/internal */
 function isEffectivelyPublic(node: TSNode): boolean {
@@ -234,7 +222,7 @@ export function parseKotlinContent(
             const mPub = isEffectivelyPublic(member);
             const mName = firstChildOfType(member, 'simple_identifier');
             if (!mName) continue;
-            const mCalls = new Map<string, number>();
+            const mCalls: CallCollector = new Map();
             const mBody = member.namedChildren.find(
               (c: TSNode) => c.type === 'function_body' || c.type === 'block',
             );
@@ -246,7 +234,7 @@ export function parseKotlinContent(
               startLine: member.startPosition.row + 1,
               endLine: member.endPosition.row + 1,
               isExported: mPub,
-              calls: callsFromMap(mCalls, mName.text),
+              calls: callsFromCollector(mCalls, mName.text),
               implementsNames: [],
             });
           }
@@ -302,7 +290,7 @@ export function parseKotlinContent(
       const nameNode = firstChildOfType(node, 'simple_identifier');
       if (!nameNode) continue;
       const fnName = nameNode.text;
-      const fnCalls = new Map<string, number>();
+      const fnCalls: CallCollector = new Map();
       const fnBody = node.namedChildren.find(
         (c: TSNode) => c.type === 'function_body' || c.type === 'block',
       );
@@ -314,7 +302,7 @@ export function parseKotlinContent(
         startLine,
         endLine,
         isExported: pub,
-        calls: callsFromMap(fnCalls, fnName),
+        calls: callsFromCollector(fnCalls, fnName),
         implementsNames: [],
       });
       if (pub) exports.push(fnName);
@@ -345,7 +333,7 @@ export function parseKotlinContent(
     imports: [...new Set(imports)],
     exports: [...new Set(exports)],
     hasDefaultExport: false,
-    symbols,
+    symbols: qualifyLocalCalls(symbols, KT_LOCAL_CALLS),
     packageName,
   };
 }

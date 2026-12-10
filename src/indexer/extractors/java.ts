@@ -5,7 +5,8 @@
  *
  * Follows the same interface and patterns as ts-parser.ts.
  */
-import type { SymbolNode, SymbolKind, CallSite } from '../../types.js';
+import type { SymbolNode, SymbolKind } from '../../types.js';
+import { addCall, callsFromCollector, qualifyLocalCalls, ALL_RECV, type CallCollector } from './local-calls.js';
 import { childrenOfType, firstChildOfType, firstChildOfTypes } from './node-helpers.js';
 import { makeParser } from './parser-factory.js';
 
@@ -18,16 +19,19 @@ const getParser = makeParser({ vendored: 'tree-sitter-java.wasm' });
 // Node helpers
 // ---------------------------------------------------------------------------
 
-/** Recursively walk a node and collect method_invocation callee names + first-seen line. */
-function collectCalls(node: TSNode, results: Map<string, number>): void {
+/** Recursively walk a node and collect method_invocation callee names + first-seen line.
+ *  recv: no object (implicit this) → 'bare'; `this.` → 'self'; anything else → 'other'. */
+function collectCalls(node: TSNode, results: CallCollector): void {
   if (node.type === 'method_invocation') {
     // method_invocation grammar: field('object', ...)? field('name', identifier) field('arguments', ...)
     // Use the field accessor — `find(c.type === 'identifier')` returns the receiver
     // identifier when the object is a bare variable (`dispatcher.notifyMessagePost(x)`),
     // not the method name. That made every member-call invisible to gs callers.
     const nameNode = node.childForFieldName('name');
-    if (nameNode && !results.has(nameNode.text)) {
-      results.set(nameNode.text, node.startPosition.row + 1);
+    if (nameNode) {
+      const obj = node.childForFieldName('object');
+      const recv = !obj ? 'bare' : obj.type === 'this' ? 'self' : 'other';
+      addCall(results, nameNode.text, node.startPosition.row + 1, recv);
     }
   }
   for (const child of node.namedChildren) {
@@ -35,14 +39,10 @@ function collectCalls(node: TSNode, results: Map<string, number>): void {
   }
 }
 
-function callsFromMap(calls: Map<string, number>, exclude?: string): CallSite[] {
-  const out: CallSite[] = [];
-  for (const [name, line] of calls) {
-    if (exclude && name === exclude) continue;
-    out.push({ name, line });
-  }
-  return out;
-}
+// Same-file calls: implicit-this `m()` and `this.m()` → this class's method, a
+// bare call in a nested class may target an enclosing class; the legacy
+// exact-name match is kept for every receiver. See local-calls.ts.
+const JAVA_LOCAL_CALLS = { bareInClass: true, bareOuterClasses: true, exactRecv: ALL_RECV };
 
 /** Strip generic type parameters: List<String> → List. Removes the innermost
  *  `<...>` repeatedly so nesting works — a single `<[^>]*>` pass turned
@@ -202,7 +202,7 @@ function extractClassMembers(
       const nameNode = firstChildOfType(child, 'identifier');
       if (!nameNode) continue;
       const methodName = nameNode.text;
-      const calls = new Map<string, number>();
+      const calls: CallCollector = new Map();
       const methodBody = firstChildOfType(child, 'block');
       if (methodBody) collectCalls(methodBody, calls);
       const annotations = getAnnotations(child);
@@ -228,7 +228,7 @@ function extractClassMembers(
         startLine,
         endLine,
         isExported: isPublic(child),
-        calls: callsFromMap(calls, methodName),
+        calls: callsFromCollector(calls, methodName),
         implementsNames: [],
       };
       if (annotations.length > 0) symbol.annotations = annotations;
@@ -237,7 +237,7 @@ function extractClassMembers(
       const nameNode = firstChildOfType(child, 'identifier');
       if (!nameNode) continue;
       const ctorName = nameNode.text;
-      const calls = new Map<string, number>();
+      const calls: CallCollector = new Map();
       const ctorBody = firstChildOfType(child, 'constructor_body');
       if (ctorBody) collectCalls(ctorBody, calls);
       const annotations = getAnnotations(child);
@@ -262,7 +262,7 @@ function extractClassMembers(
         startLine,
         endLine,
         isExported: isPublic(child),
-        calls: callsFromMap(calls),
+        calls: callsFromCollector(calls),
         implementsNames: [],
       };
       if (annotations.length > 0) symbol.annotations = annotations;
@@ -628,11 +628,7 @@ export function extractJavaFromRoot(root: TSNode, fileId: string): JavaParseResu
   }
 
   // Resolve intra-file calls
-  const symbolIdByName = new Map<string, string>(rawSymbols.map(s => [s.name, s.id]));
-  const resolvedSymbols = rawSymbols.map(sym => ({
-    ...sym,
-    calls: sym.calls.map(c => ({ name: symbolIdByName.get(c.name) ?? c.name, line: c.line })),
-  }));
+  const resolvedSymbols = qualifyLocalCalls(rawSymbols, JAVA_LOCAL_CALLS);
 
   return {
     imports: [...new Set(imports)],

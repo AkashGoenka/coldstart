@@ -1,4 +1,5 @@
-import type { SymbolNode, CallSite } from '../../types.js';
+import type { SymbolNode } from '../../types.js';
+import { addCall, callsFromCollector, qualifyLocalCalls, type CallCollector } from './local-calls.js';
 import { firstChildOfType } from './node-helpers.js';
 import { makeParser } from './parser-factory.js';
 
@@ -7,27 +8,25 @@ type TSNode = any;
 
 const getParser = makeParser({ vendored: 'tree-sitter-cpp.wasm' });
 
-/** Recursively collect call_expression callee names + first-seen line in a subtree. */
-function collectCalls(node: TSNode, results: Map<string, number>): void {
+/** Collect call_expression callee names + first-seen line.
+ *  recv: `f()` → 'bare' (implicit this or free function); `this->m()` → 'self';
+ *  `obj.m()` / `ns::f()` → 'other'. */
+function collectCalls(node: TSNode, results: CallCollector): void {
   if (node.type === 'call_expression') {
     const fn = node.namedChildren[0];
-    let calleeName: string | null = null;
-    if (fn) {
-      if (fn.type === 'identifier') {
-        // plain call: helper(x)
-        calleeName = fn.text;
-      } else if (fn.type === 'field_expression') {
-        // member call: obj.method(args) — field_identifier is the method name
-        const fieldId = fn.namedChildren.find((c: TSNode) => c.type === 'field_identifier');
-        if (fieldId) calleeName = fieldId.text;
-      } else if (fn.type === 'qualified_identifier') {
-        // namespace call: ns::func(args) — last child is the identifier
-        const last = fn.namedChildren.at(-1);
-        if (last?.type === 'identifier') calleeName = last.text;
-      }
-    }
-    if (calleeName && !results.has(calleeName)) {
-      results.set(calleeName, node.startPosition.row + 1);
+    const line = node.startPosition.row + 1;
+    if (fn?.type === 'identifier') {
+      // plain call: helper(x)
+      addCall(results, fn.text, line, 'bare');
+    } else if (fn?.type === 'field_expression') {
+      // member call: obj.method(args) — field_identifier is the method name
+      const fieldId = fn.namedChildren.find((c: TSNode) => c.type === 'field_identifier');
+      const arg = fn.childForFieldName('argument');
+      if (fieldId) addCall(results, fieldId.text, line, arg?.type === 'this' ? 'self' : 'other');
+    } else if (fn?.type === 'qualified_identifier') {
+      // namespace call: ns::func(args) — last child is the identifier
+      const last = fn.namedChildren.at(-1);
+      if (last?.type === 'identifier') addCall(results, last.text, line, 'other');
     }
   }
   for (const child of node.namedChildren) {
@@ -35,13 +34,10 @@ function collectCalls(node: TSNode, results: Map<string, number>): void {
   }
 }
 
-function callsFromMap(calls: Map<string, number>): CallSite[] {
-  const out: CallSite[] = [];
-  for (const [name, line] of calls) {
-    out.push({ name, line });
-  }
-  return out;
-}
+// Same-file calls: implicit-this `m()` / `this->m()` → this class's method, else
+// an exact-name symbol here (free functions, out-of-line definitions). See local-calls.ts.
+const CPP_LOCAL_CALLS = { bareInClass: true, bareOuterClasses: true, exactRecv: new Set(['bare', 'self'] as const), sep: '::' };
+
 
 export interface CppParseResult {
   imports: string[];
@@ -205,7 +201,7 @@ export function parseCppContent(content: string, fileId: string): CppParseResult
         const name = extractName(declarator);
         if (name) {
           const qualName = scope ? `${scope}::${name}` : name;
-          const callsMap = new Map<string, number>();
+          const callsMap: CallCollector = new Map();
           const body = firstChildOfType(node, 'compound_statement');
           if (body) collectCalls(body, callsMap);
           symbols.push({
@@ -215,7 +211,7 @@ export function parseCppContent(content: string, fileId: string): CppParseResult
             startLine,
             endLine,
             isExported: true,
-            calls: callsFromMap(callsMap),
+            calls: callsFromCollector(callsMap),
             implementsNames: [],
           });
           if (!scope) exports.push(name);
@@ -254,6 +250,6 @@ export function parseCppContent(content: string, fileId: string): CppParseResult
     imports: [...new Set(imports)],
     exports: [...new Set(exports)],
     hasDefaultExport: false,
-    symbols,
+    symbols: qualifyLocalCalls(symbols, CPP_LOCAL_CALLS),
   };
 }
