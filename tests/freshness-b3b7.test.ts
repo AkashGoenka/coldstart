@@ -744,40 +744,52 @@ describe('disk-cache generations', () => {
     expect(loaded!.files.size).toBe(2);
   });
 
-  it('save twice → meta.gen increments, g1 files persist, g0 files gone after save #3', async () => {
-    const index1 = makeIndex(testRoot);
-    await saveCachedIndex(index1, cacheDir);
-
+  it('identical re-save reuses every segment file (compare, don\'t track)', async () => {
     const cdir = getCacheDir(testRoot, cacheDir);
-    const meta1 = JSON.parse(fs.readFileSync(path.join(cdir, 'meta.json'), 'utf8'));
-    expect(meta1.gen).toBe(1);
+    const readMeta = () => JSON.parse(fs.readFileSync(path.join(cdir, 'meta.json'), 'utf8'));
+    await saveCachedIndex(makeIndex(testRoot), cacheDir);
+    const m1 = readMeta();
+    expect(m1.gen).toBe(1);
+    expect(Object.values(m1.segments).every((s: any) => s.file.startsWith('g1-'))).toBe(true);
 
-    const files1 = fs.readdirSync(cdir);
-    const g1Files = files1.filter((f) => f.startsWith('g1-'));
-    expect(g1Files.length).toBeGreaterThan(0);
+    await saveCachedIndex(makeIndex(testRoot), cacheDir);
+    await saveCachedIndex(makeIndex(testRoot), cacheDir);
+    const m3 = readMeta();
+    expect(m3.gen).toBe(3);
+    // Same content → the manifest still points at the gen-1 files, and they are on disk.
+    expect(m3.segments).toEqual(m1.segments);
+    for (const s of Object.values(m3.segments) as any[]) expect(fs.existsSync(path.join(cdir, s.file))).toBe(true);
+    // Sketches are written per generation: this one and the previous survive, older ones are swept.
+    const files = fs.readdirSync(cdir);
+    expect(files).toContain('g3-sketches.jsonl');
+    expect(files).toContain('g2-sketches.jsonl');
+    expect(files).not.toContain('g1-sketches.jsonl');
+  });
 
-    // Save again
-    const index2 = makeIndex(testRoot);
-    await saveCachedIndex(index2, cacheDir);
+  it('a changed segment gets a new file; the old one survives exactly one more save', async () => {
+    const cdir = getCacheDir(testRoot, cacheDir);
+    const readMeta = () => JSON.parse(fs.readFileSync(path.join(cdir, 'meta.json'), 'utf8'));
+    await saveCachedIndex(makeIndex(testRoot, ['src/a.ts']), cacheDir);
+    await saveCachedIndex(makeIndex(testRoot, ['src/a.ts', 'src/b.ts']), cacheDir);
+    // gen 2 rewrote the table; gen 1's table stays for a reader that read the gen-1 manifest moments ago
+    expect(readMeta().segments['table.json.gz'].file).toBe('g2-table.json.gz');
+    expect(fs.existsSync(path.join(cdir, 'g1-table.json.gz'))).toBe(true);
 
-    const meta2 = JSON.parse(fs.readFileSync(path.join(cdir, 'meta.json'), 'utf8'));
-    expect(meta2.gen).toBe(2);
+    await saveCachedIndex(makeIndex(testRoot, ['src/a.ts', 'src/b.ts', 'src/c.ts']), cacheDir);
+    expect(readMeta().segments['table.json.gz'].file).toBe('g3-table.json.gz');
+    expect(fs.existsSync(path.join(cdir, 'g2-table.json.gz'))).toBe(true);
+    expect(fs.existsSync(path.join(cdir, 'g1-table.json.gz'))).toBe(false);
+    const loaded = await loadCachedIndex(testRoot, cacheDir, 'full');
+    expect([...loaded!.files.keys()]).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts']);
+  });
 
-    // g1 files should still exist
-    const files2 = fs.readdirSync(cdir);
-    expect(files2.filter((f) => f.startsWith('g1-')).length).toBeGreaterThan(0);
-
-    // Save a third time
-    const index3 = makeIndex(testRoot);
-    await saveCachedIndex(index3, cacheDir);
-
-    const meta3 = JSON.parse(fs.readFileSync(path.join(cdir, 'meta.json'), 'utf8'));
-    expect(meta3.gen).toBe(3);
-
-    // Now g1 should be swept
-    const files3 = fs.readdirSync(cdir);
-    expect(files3.filter((f) => f.startsWith('g1-')).length).toBe(0);
-    expect(files3.filter((f) => f.startsWith('g2-')).length).toBeGreaterThan(0);
+  it('a damaged fingerprints.json reads as a cache miss', async () => {
+    await saveCachedIndex(makeIndex(testRoot), cacheDir);
+    const cdir = getCacheDir(testRoot, cacheDir);
+    const file = JSON.parse(fs.readFileSync(path.join(cdir, 'meta.json'), 'utf8')).segments['fingerprints.json'].file;
+    fs.writeFileSync(path.join(cdir, file), '[[1,2]]');
+    expect(await loadCachedIndex(testRoot, cacheDir, 'full')).toBeNull();
+    expect(await loadCachedIndex(testRoot, cacheDir, 'find')).not.toBeNull(); // readers never read it
   });
 
   it('load after each save returns latest data', async () => {

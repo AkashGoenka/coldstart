@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The keeper saves only the parts of the index cache that changed. After an edit on a large repo (16k-file JMRI)
+  a save rewrites 3-8 of 69 cache files instead of all of them, and takes about half the CPU (2.0 s -> 1.0 s).
+  Every save still checks the whole index against what is on disk, so the cache always matches the keeper's
+  index. The cache format changes, so each repo's index is rebuilt once after upgrading.
+
 ## [3.1.0] - 2026-12-06
 
 ### Changed
