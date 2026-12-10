@@ -61,6 +61,7 @@ export function baseIndexedFile(
     containerResolutions: parsed.containerResolutions,
     djangoConventionRefs: parsed.djangoConventionRefs,
     submoduleImportCandidates: parsed.submoduleImportCandidates,
+    cppDeclarations: parsed.cppDeclarations,
     contentTokens: parsed.contentTokens,
   };
 }

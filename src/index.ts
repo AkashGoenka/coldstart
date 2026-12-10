@@ -236,7 +236,7 @@ export async function buildIndex(
   }
 
   const filesMap = new Map<string, IndexedFile>(indexedFiles.map(f => [f.id, f]));
-  const allSymbolEdgesBuilt = buildSymbolEdges(indexedFiles, outEdges, filesMap);
+  const allSymbolEdgesBuilt = buildSymbolEdges(indexedFiles, outEdges, filesMap, inEdges);
   for (const e of allSymbolEdgesBuilt) allSymbolEdges.push(e);
 
   for (const file of indexedFiles) {

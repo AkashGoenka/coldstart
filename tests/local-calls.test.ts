@@ -130,6 +130,19 @@ const SOURCES: Record<string, [Language, string]> = {
     '  void check() {}',
     '};',
   ].join('\n')],
+  // Out-of-line definitions (the usual .cpp shape): named by their class, so bare
+  // calls resolve to that class's member, not to another class's same-named one.
+  'impl.cpp': ['cpp', [
+    'namespace ns {',
+    'static int helper() { return 1; }',
+    'void Svc::run() { process(); helper(); Other(); }',
+    'void Svc::process() {}',
+    'void Alt::process() {}',
+    'Svc::~Svc() { process(); }',
+    'Other::Other() {}',
+    '}',
+    'void Svc::late() { process(); }',
+  ].join('\n')],
 };
 
 let dir: string;
@@ -213,6 +226,16 @@ describe('same-file call qualification', () => {
       ['svc.cpp#Svc::process', 'svc.cpp#Svc::check', 'process', 'svc.cpp#helper'].sort());
   });
 
+  it('C++ out-of-line: Svc::m is named by its class; bare calls → own class, then namespace, then ctor', () => {
+    expect(parsed.get('impl.cpp')!.map(s => s.name)).toEqual(
+      ['ns::helper', 'ns::Svc::run', 'ns::Svc::process', 'ns::Alt::process', 'ns::Svc::~Svc', 'ns::Other::Other', 'Svc::late']);
+    expect(callsOf('impl.cpp', 'ns::Svc::run').sort()).toEqual(
+      ['impl.cpp#ns::Svc::process', 'impl.cpp#ns::helper', 'impl.cpp#ns::Other::Other'].sort());
+    expect(callsOf('impl.cpp', 'ns::Svc::~Svc')).toEqual(['impl.cpp#ns::Svc::process']);
+    // outside the namespace block (or after tree-sitter error recovery dropped it): Svc still means ns::Svc
+    expect(callsOf('impl.cpp', 'Svc::late')).toEqual(['impl.cpp#ns::Svc::process']);
+  });
+
   it('never leaks the extractor-internal receiver field', () => {
     for (const syms of parsed.values()) for (const s of syms) for (const c of s.calls) expect(c).not.toHaveProperty('recv');
   });
@@ -246,5 +269,13 @@ describe('gs --symbol shows same-file callers', () => {
   it('lists the implicit-self caller of a private Ruby method', () => {
     const r = handleGetStructure(index(), { file_path: 'svc.rb', symbol: 'process' }) as { __rawText: string };
     expect(r.__rawText).toContain('callers: L9 (Admin::Svc.run)');
+  });
+
+  it('C++: --symbol by bare name hits the out-of-line Svc::m and lists its same-file callers', () => {
+    const r = handleGetStructure(index(), { file_path: 'impl.cpp', symbol: 'run' }) as { __rawText: string };
+    expect(r.__rawText).toContain('ns::Svc::run');
+    const p = handleGetStructure(index(), { file_path: 'impl.cpp', symbol: 'process' }) as { __rawText: string };
+    expect(p.__rawText).toContain('ns::Alt::process'); // both classes' process, by last segment
+    expect(p.__rawText).toMatch(/callers: L3 \(ns::Svc::run\); L6 \(ns::Svc::~Svc\); L9 \(Svc::late\)/);
   });
 });
