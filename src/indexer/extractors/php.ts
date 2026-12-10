@@ -1,4 +1,5 @@
-import type { SymbolNode, CallSite } from '../../types.js';
+import type { SymbolNode } from '../../types.js';
+import { addCall, callsFromCollector, qualifyLocalCalls, type CallCollector } from './local-calls.js';
 import { childrenOfType, firstChildOfType } from './node-helpers.js';
 import { makeParser } from './parser-factory.js';
 
@@ -21,36 +22,36 @@ function hasPublicModifier(node: TSNode): boolean {
   );
 }
 
-/** Recursively collect call site names + first-seen line in a subtree.
- *  Handles two PHP call node types:
- *  - member_call_expression  ($obj->method())  — name via field 'name'
- *  - function_call_expression (someFunc())      — function via field 'function'
- */
-function collectCalls(node: TSNode, results: Map<string, number>): void {
+/** Collect call names + first-seen line.
+ *  recv: `foo()` → 'bare' (a function); `$this->m()`, `self::m()`, `static::m()` → 'self';
+ *  `$obj->m()` → 'other'. */
+function collectCalls(node: TSNode, results: CallCollector): void {
+  const line = node.startPosition.row + 1;
   if (node.type === 'member_call_expression') {
     const nameNode = node.childForFieldName('name');
-    if (nameNode && !results.has(nameNode.text)) {
-      results.set(nameNode.text, node.startPosition.row + 1);
+    const obj = node.childForFieldName('object');
+    const isSelf = obj?.type === 'variable_name' && obj.text === '$this';
+    if (nameNode) addCall(results, nameNode.text, line, isSelf ? 'self' : 'other');
+  } else if (node.type === 'scoped_call_expression') {
+    // Only `self::` / `static::` — `Foo::bar()` and `parent::` target another class.
+    const scope = node.childForFieldName('scope');
+    const nameNode = node.childForFieldName('name');
+    if (nameNode && scope?.type === 'relative_scope' && (scope.text === 'self' || scope.text === 'static')) {
+      addCall(results, nameNode.text, line, 'self');
     }
   } else if (node.type === 'function_call_expression') {
     const funcNode = node.childForFieldName('function');
-    if (funcNode && !results.has(funcNode.text)) {
-      results.set(funcNode.text, node.startPosition.row + 1);
-    }
+    if (funcNode) addCall(results, funcNode.text, line, 'bare');
   }
   for (const child of node.namedChildren) {
     collectCalls(child, results);
   }
 }
 
-function callsFromMap(calls: Map<string, number>, exclude?: string): CallSite[] {
-  const out: CallSite[] = [];
-  for (const [name, line] of calls) {
-    if (exclude && name === exclude) continue;
-    out.push({ name, line });
-  }
-  return out;
-}
+// Same-file calls: `$this->m()` / `self::m()` → this class's method; bare `f()` →
+// a function here (PHP methods need a receiver). See local-calls.ts.
+const PHP_LOCAL_CALLS = { bareInClass: false, bareOuterClasses: false, exactRecv: new Set(['bare'] as const) };
+
 
 /** Extract class::class references from call arguments and class constant accesses.
  *  Returns fully-qualified class names after resolving via imports and namespace context. */
@@ -357,7 +358,7 @@ export function parsePhpContent(
             const mName = firstChildOfType(member, 'name');
             if (!mName) continue;
             if (pub) exports.push(`${className}.${mName.text}`);
-            const mCalls = new Map<string, number>();
+            const mCalls: CallCollector = new Map();
             const mBody = firstChildOfType(member, 'compound_statement');
             if (mBody) {
               collectCalls(mBody, mCalls);
@@ -375,7 +376,7 @@ export function parsePhpContent(
               startLine: member.startPosition.row + 1,
               endLine: member.endPosition.row + 1,
               isExported: pub,
-              calls: callsFromMap(mCalls, mName.text),
+              calls: callsFromCollector(mCalls, mName.text),
               implementsNames: [],
             });
           }
@@ -394,7 +395,7 @@ export function parsePhpContent(
       const nameNode = firstChildOfType(node, 'name');
       if (!nameNode) return;
       const fnName = nameNode.text;
-      const fnCalls = new Map<string, number>();
+      const fnCalls: CallCollector = new Map();
       const fnBody = firstChildOfType(node, 'compound_statement');
       if (fnBody) collectCalls(fnBody, fnCalls);
       symbols.push({
@@ -404,7 +405,7 @@ export function parsePhpContent(
         startLine,
         endLine,
         isExported: true,
-        calls: callsFromMap(fnCalls, fnName),
+        calls: callsFromCollector(fnCalls, fnName),
         implementsNames: [],
       });
       exports.push(fnName);
@@ -419,7 +420,7 @@ export function parsePhpContent(
     imports: [...new Set(imports)],
     exports: [...new Set(exports)],
     hasDefaultExport: false,
-    symbols,
+    symbols: qualifyLocalCalls(symbols, PHP_LOCAL_CALLS),
     eloquentRelations: eloquentRelations.length > 0 ? eloquentRelations : undefined,
     containerResolutions: containerResolutions.length > 0 ? containerResolutions : undefined,
   };

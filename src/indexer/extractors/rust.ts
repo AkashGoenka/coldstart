@@ -1,4 +1,5 @@
-import type { SymbolNode, CallSite } from '../../types.js';
+import type { SymbolNode } from '../../types.js';
+import { addCall, callsFromCollector, qualifyLocalCalls, type CallCollector } from './local-calls.js';
 import { firstChildOfType } from './node-helpers.js';
 import { makeParser } from './parser-factory.js';
 
@@ -16,31 +17,23 @@ function hasVisibilityPub(node: TSNode): boolean {
   return node.namedChildren.some((c: TSNode) => c.type === 'visibility_modifier');
 }
 
-/** Recursively walk a node and collect call_expression callee names + first-seen line.
- *
- *  call_expression grammar has three callee shapes:
- *    foo()           → identifier              → text is the name
- *    baz::qux()      → scoped_identifier       → last :: segment is the name
- *    obj.method()    → field_expression        → field_identifier child is the name
- */
-function collectCalls(node: TSNode, results: Map<string, number>): void {
+/** Collect call_expression callee names + first-seen line.
+ *  recv: `foo()` → 'bare'; `self.m()` / `Self::m()` → 'self'; `x.m()` / `Foo::m()` → 'other'. */
+function collectCalls(node: TSNode, results: CallCollector): void {
   if (node.type === 'call_expression') {
     const callee = node.namedChildren[0];
-    if (callee) {
-      let name: string | null = null;
-      if (callee.type === 'identifier') {
-        name = callee.text;
-      } else if (callee.type === 'scoped_identifier') {
-        // last segment after '::'
-        const segs = (callee.text as string).split('::');
-        name = segs[segs.length - 1];
-      } else if (callee.type === 'field_expression') {
-        const fieldId = callee.namedChildren.find((c: TSNode) => c.type === 'field_identifier');
-        if (fieldId) name = fieldId.text;
-      }
-      if (name && !results.has(name)) {
-        results.set(name, node.startPosition.row + 1);
-      }
+    const line = node.startPosition.row + 1;
+    if (callee?.type === 'identifier') {
+      addCall(results, callee.text, line, 'bare');
+    } else if (callee?.type === 'scoped_identifier') {
+      // last segment after '::'
+      const segs = (callee.text as string).split('::');
+      const isSelf = segs.length === 2 && segs[0] === 'Self';
+      addCall(results, segs[segs.length - 1], line, isSelf ? 'self' : 'other');
+    } else if (callee?.type === 'field_expression') {
+      const fieldId = callee.namedChildren.find((c: TSNode) => c.type === 'field_identifier');
+      const value = callee.childForFieldName('value');
+      if (fieldId) addCall(results, fieldId.text, line, value?.type === 'self' ? 'self' : 'other');
     }
   }
   for (const child of node.namedChildren) {
@@ -48,14 +41,10 @@ function collectCalls(node: TSNode, results: Map<string, number>): void {
   }
 }
 
-function callsFromMap(calls: Map<string, number>, exclude?: string): CallSite[] {
-  const out: CallSite[] = [];
-  for (const [name, line] of calls) {
-    if (exclude && name === exclude) continue;
-    out.push({ name, line });
-  }
-  return out;
-}
+// Same-file calls: `self.m()` / `Self::m()` → this impl's method; bare `f()` → a
+// top-level fn here (a bare call never reaches a method). See local-calls.ts.
+const RS_LOCAL_CALLS = { bareInClass: false, bareOuterClasses: false, exactRecv: new Set(['bare'] as const), sep: '::' };
+
 
 // In-crate prefixes — these resolve to symbols within the current crate's
 // module tree, not to other files in a workspace.
@@ -193,7 +182,7 @@ export function parseRustContent(
       const nameNode = firstChildOfType(node, 'identifier');
       if (!nameNode) return;
       const fnName = parentName ? `${parentName}::${nameNode.text}` : nameNode.text;
-      const callsMap = new Map<string, number>();
+      const callsMap: CallCollector = new Map();
       const body = firstChildOfType(node, 'block');
       if (body) collectCalls(body, callsMap);
       symbols.push({
@@ -203,7 +192,7 @@ export function parseRustContent(
         startLine,
         endLine,
         isExported: pub,
-        calls: callsFromMap(callsMap, nameNode.text),
+        calls: callsFromCollector(callsMap, nameNode.text),
         implementsNames: [],
       });
       if (pub && !parentName) exports.push(nameNode.text);
@@ -326,6 +315,6 @@ export function parseRustContent(
     imports: [...new Set(imports)],
     exports: [...new Set(exports)],
     hasDefaultExport: false,
-    symbols,
+    symbols: qualifyLocalCalls(symbols, RS_LOCAL_CALLS),
   };
 }

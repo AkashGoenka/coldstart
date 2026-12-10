@@ -69,7 +69,7 @@ export const TOOL_DEFINITIONS = [
         view: {
           type: 'string',
           enum: ['full', 'symbols', 'imports', 'importers', 'callers'],
-          description: 'Which sections to return. Default "full" = symbols (with inline callers) + imports + importers. Use one of the narrower views to halve or quarter the output when you know what you need: "symbols" (shape only, no callers), "imports" (outbound only), "importers" (inbound only), "callers" (per-symbol cross-file callers in expanded form, no symbol shape).',
+          description: 'Which sections to return. Default "full" = symbols (with inline callers) + imports + importers. Use one of the narrower views to halve or quarter the output when you know what you need: "symbols" (shape only, no callers), "imports" (outbound only), "importers" (inbound only), "callers" (per-symbol callers in expanded form, every symbol incl. private methods, same-file callers as L<line>; no symbol shape).',
         },
         symbol: {
           type: 'string',

@@ -1,4 +1,5 @@
-import type { SymbolNode, CallSite } from '../../types.js';
+import type { SymbolNode } from '../../types.js';
+import { addCall, callsFromCollector, qualifyLocalCalls, type CallCollector } from './local-calls.js';
 import { firstChildOfType } from './node-helpers.js';
 import { makeParser } from './parser-factory.js';
 
@@ -16,41 +17,33 @@ function isExported(name: string): boolean {
   return name.length > 0 && name[0] === name[0].toUpperCase() && name[0] !== name[0].toLowerCase();
 }
 
-/** Recursively collect call_expression callee names + first-seen line in a subtree. */
-function collectCalls(node: TSNode, results: Map<string, number>): void {
+/** Collect call_expression callee names + first-seen line.
+ *  recv: `foo()` → 'bare'; `<receiver>.m()` where <receiver> is the method's own
+ *  receiver variable (`s` in `func (s *Server)`) → 'self'; anything else → 'other'. */
+function collectCalls(node: TSNode, results: CallCollector, selfName?: string): void {
   if (node.type === 'call_expression') {
     // call_expression grammar: field('function', ...) field('arguments', ...)
-    // The function field may be:
-    //   - identifier           → bare call: foo(...)
-    //   - selector_expression  → member call: pkg.Foo(...) — use the field 'field' child
     const fnNode = node.childForFieldName('function');
-    if (fnNode) {
-      let calleeName: string | null = null;
-      if (fnNode.type === 'identifier') {
-        calleeName = fnNode.text;
-      } else if (fnNode.type === 'selector_expression') {
-        // selector_expression: field('operand', ...) '.' field('field', field_identifier)
-        const fieldNode = fnNode.childForFieldName('field');
-        if (fieldNode) calleeName = fieldNode.text;
-      }
-      if (calleeName && !results.has(calleeName)) {
-        results.set(calleeName, node.startPosition.row + 1);
-      }
+    const line = node.startPosition.row + 1;
+    if (fnNode?.type === 'identifier') {
+      addCall(results, fnNode.text, line, 'bare');
+    } else if (fnNode?.type === 'selector_expression') {
+      // selector_expression: field('operand', ...) '.' field('field', field_identifier)
+      const fieldNode = fnNode.childForFieldName('field');
+      const operand = fnNode.childForFieldName('operand');
+      const isSelf = !!selfName && operand?.type === 'identifier' && operand.text === selfName;
+      if (fieldNode) addCall(results, fieldNode.text, line, isSelf ? 'self' : 'other');
     }
   }
   for (const child of node.namedChildren) {
-    collectCalls(child, results);
+    collectCalls(child, results, selfName);
   }
 }
 
-function callsFromMap(calls: Map<string, number>, exclude?: string): CallSite[] {
-  const out: CallSite[] = [];
-  for (const [name, line] of calls) {
-    if (exclude && name === exclude) continue;
-    out.push({ name, line });
-  }
-  return out;
-}
+// Same-file calls: `s.m()` on the method's own receiver → that type's method;
+// bare `f()` → a function here (Go has no implicit receiver). See local-calls.ts.
+const GO_LOCAL_CALLS = { bareInClass: false, bareOuterClasses: false, exactRecv: new Set(['bare'] as const) };
+
 
 // ---------------------------------------------------------------------------
 // Result type
@@ -125,7 +118,7 @@ export function parseGoContent(
       if (!nameNode) continue;
       const fnName = nameNode.text;
       const exp = isExported(fnName);
-      const calls = new Map<string, number>();
+      const calls: CallCollector = new Map();
       const body = firstChildOfType(node, 'block');
       if (body) collectCalls(body, calls);
       symbols.push({
@@ -135,7 +128,7 @@ export function parseGoContent(
         startLine: node.startPosition.row + 1,
         endLine: node.endPosition.row + 1,
         isExported: exp,
-        calls: callsFromMap(calls, fnName),
+        calls: callsFromCollector(calls, fnName),
         implementsNames: [],
       });
       if (exp) exports.push(fnName);
@@ -151,9 +144,11 @@ export function parseGoContent(
       // Receiver type name
       const receiver = firstChildOfType(node, 'parameter_list');
       let receiverType = '';
+      let receiverName: string | undefined;
       if (receiver) {
         const paramDecl = firstChildOfType(receiver, 'parameter_declaration');
         if (paramDecl) {
+          receiverName = paramDecl.childForFieldName('name')?.text;
           const typeId = paramDecl.namedChildren.find(
             (c: TSNode) => c.type === 'type_identifier' || c.type === 'pointer_type',
           );
@@ -165,9 +160,9 @@ export function parseGoContent(
         }
       }
       const fullName = receiverType ? `${receiverType}.${fnName}` : fnName;
-      const calls = new Map<string, number>();
+      const calls: CallCollector = new Map();
       const body = firstChildOfType(node, 'block');
-      if (body) collectCalls(body, calls);
+      if (body) collectCalls(body, calls, receiverName);
       symbols.push({
         id: `${fileId}#${fullName}`,
         name: fullName,
@@ -175,7 +170,7 @@ export function parseGoContent(
         startLine: node.startPosition.row + 1,
         endLine: node.endPosition.row + 1,
         isExported: exp,
-        calls: callsFromMap(calls, fnName),
+        calls: callsFromCollector(calls, fnName),
         implementsNames: [],
       });
       continue;
@@ -236,6 +231,6 @@ export function parseGoContent(
     imports: [...new Set(imports)],
     exports: [...new Set(exports)],
     hasDefaultExport: false,
-    symbols,
+    symbols: qualifyLocalCalls(symbols, GO_LOCAL_CALLS),
   };
 }

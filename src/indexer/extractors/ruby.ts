@@ -5,7 +5,8 @@
  *
  * Follows the same interface and patterns as ts-parser.ts.
  */
-import type { SymbolNode, CallSite } from '../../types.js';
+import type { SymbolNode } from '../../types.js';
+import { addCall, callsFromCollector, qualifyLocalCalls, ALL_RECV, type CallCollector } from './local-calls.js';
 import { childrenOfType, firstChildOfType, firstChildOfTypes, sameNode } from './node-helpers.js';
 import { makeParser } from './parser-factory.js';
 
@@ -18,36 +19,34 @@ const getParser = makeParser({ vendored: 'tree-sitter-ruby.wasm' });
 // Node helpers
 // ---------------------------------------------------------------------------
 
-/** Collect all call node method names + first-seen line in a subtree */
-function collectCalls(node: TSNode, results: Map<string, number>): void {
+/** Collect all call node method names + first-seen line in a subtree.
+ *  recv: no receiver (implicit self) → 'bare'; `self.` → 'self'; anything else → 'other'. */
+function collectCalls(node: TSNode, results: CallCollector): void {
+  const line = node.startPosition.row + 1;
   if (node.type === 'call') {
-    // call grammar: field('receiver', ...) '.' field('method', identifier|constant) field('arguments', ...)?
+    // call grammar: field('receiver', ...)? '.' field('method', identifier|constant) field('arguments', ...)?
     // Use the field accessor — `find(...)` returns the receiver when it's a bare
     // identifier/constant, not the method name.
     const methodNode = node.childForFieldName('method');
-    if (methodNode && !results.has(methodNode.text)) {
-      results.set(methodNode.text, node.startPosition.row + 1);
+    if (methodNode) {
+      const receiver = node.childForFieldName('receiver');
+      const recv = !receiver ? 'bare' : receiver.type === 'self' ? 'self' : 'other';
+      addCall(results, methodNode.text, line, recv);
     }
   } else if (node.type === 'method_call' || node.type === 'command') {
     // bare method call: method_name args
     const methodNode = node.namedChildren[0];
-    if (methodNode?.type === 'identifier' && !results.has(methodNode.text)) {
-      results.set(methodNode.text, node.startPosition.row + 1);
-    }
+    if (methodNode?.type === 'identifier') addCall(results, methodNode.text, line, 'bare');
   }
   for (const child of node.namedChildren) {
     collectCalls(child, results);
   }
 }
 
-function callsFromMap(calls: Map<string, number>, exclude?: string): CallSite[] {
-  const out: CallSite[] = [];
-  for (const [name, line] of calls) {
-    if (exclude && name === exclude) continue;
-    out.push({ name, line });
-  }
-  return out;
-}
+// Same-file calls: implicit-self `m()` and `self.m()` → this class's method
+// (singleton methods resolve among `Class.self.*`); the legacy exact-name match
+// (top-level defs) is kept for every receiver. See local-calls.ts.
+const RB_LOCAL_CALLS = { bareInClass: true, bareOuterClasses: false, exactRecv: ALL_RECV };
 
 /** Get constant name from a scope_resolution or constant node */
 function getConstantName(node: TSNode): string | null {
@@ -595,7 +594,7 @@ function extractMethod(
       : `${parentName}.${methodName}`
     : methodName;
 
-  const calls = new Map<string, number>();
+  const calls: CallCollector = new Map();
   const body = firstChildOfTypes(node, ['body_statement', 'do_block']);
   if (body) collectCalls(body, calls);
   // also scan the whole node for calls
@@ -608,7 +607,7 @@ function extractMethod(
     startLine,
     endLine,
     isExported: !parentName, // top-level methods are "exported" by default in Ruby
-    calls: callsFromMap(calls, methodName),
+    calls: callsFromCollector(calls, methodName),
     implementsNames: [],
   };
 }
@@ -1044,11 +1043,7 @@ export function parseRubyContent(
   const constantReferences = collectConstantReferences(root);
 
   // Resolve intra-file calls: replace plain names with full IDs
-  const symbolIdByName = new Map<string, string>(rawSymbols.map(s => [s.name, s.id]));
-  const resolvedSymbols = rawSymbols.map(sym => ({
-    ...sym,
-    calls: sym.calls.map(c => ({ name: symbolIdByName.get(c.name) ?? c.name, line: c.line })),
-  }));
+  const resolvedSymbols = qualifyLocalCalls(rawSymbols, RB_LOCAL_CALLS);
 
   return {
     imports: [...new Set(imports)],

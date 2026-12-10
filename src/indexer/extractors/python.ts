@@ -1,4 +1,5 @@
-import type { SymbolNode, CallSite } from '../../types.js';
+import type { SymbolNode } from '../../types.js';
+import { addCall, callsFromCollector, qualifyLocalCalls, type CallCollector } from './local-calls.js';
 import { childrenOfType, firstChildOfType, sameNode } from './node-helpers.js';
 import { makeParser } from './parser-factory.js';
 
@@ -37,23 +38,24 @@ function extractAllList(node: TSNode): string[] {
 // ---------------------------------------------------------------------------
 
 /** Recursively walk a node and collect call expression callee names + first-seen line.
- *  For bare calls (`foo(x)`) the callee is the identifier text.
+ *  For bare calls (`foo(x)`) the callee is the identifier text (recv 'bare').
  *  For attribute calls (`self.bar(x)`, `obj.method()`) the callee is the last
- *  identifier in the attribute chain (the method name, not the receiver). */
-function collectCalls(node: TSNode, results: Map<string, number>): void {
+ *  identifier in the attribute chain; recv is 'self' only for a plain `self.` /
+ *  `cls.` receiver (`self.query.filter()` is 'other'). */
+function collectCalls(node: TSNode, results: CallCollector): void {
   if (node.type === 'call') {
     const fnNode = node.childForFieldName('function');
     if (fnNode) {
-      let name: string | undefined;
+      const line = node.startPosition.row + 1;
       if (fnNode.type === 'identifier') {
-        name = fnNode.text;
+        addCall(results, fnNode.text, line, 'bare');
       } else if (fnNode.type === 'attribute') {
         // attribute: receiver '.' method — last named child is the method identifier
         const children: TSNode[] = fnNode.namedChildren;
-        name = children[children.length - 1]?.text;
-      }
-      if (name && !results.has(name)) {
-        results.set(name, node.startPosition.row + 1);
+        const name = children[children.length - 1]?.text;
+        const obj = fnNode.childForFieldName('object');
+        const isSelf = obj?.type === 'identifier' && (obj.text === 'self' || obj.text === 'cls');
+        if (name) addCall(results, name, line, isSelf ? 'self' : 'other');
       }
     }
   }
@@ -62,13 +64,7 @@ function collectCalls(node: TSNode, results: Map<string, number>): void {
   }
 }
 
-function callsFromMap(calls: Map<string, number>): CallSite[] {
-  const out: CallSite[] = [];
-  for (const [name, line] of calls) {
-    out.push({ name, line });
-  }
-  return out;
-}
+const PY_LOCAL_CALLS = { bareInClass: false, bareOuterClasses: false, exactRecv: new Set(['bare'] as const) };
 
 // ---------------------------------------------------------------------------
 // Django convention reference extraction
@@ -406,7 +402,7 @@ export function parsePythonContent(
             const fnName = firstChildOfType(fnNode, 'identifier');
             if (!fnName) continue;
             const methodBodyNode = firstChildOfType(fnNode, 'block');
-            const callMap = new Map<string, number>();
+            const callMap: CallCollector = new Map();
             if (methodBodyNode) collectCalls(methodBodyNode, callMap);
             symbols.push({
               id: `${fileId}#${className}.${fnName.text}`,
@@ -415,7 +411,7 @@ export function parsePythonContent(
               startLine: member.startPosition.row + 1,
               endLine: member.endPosition.row + 1,
               isExported: false,
-              calls: callsFromMap(callMap),
+              calls: callsFromCollector(callMap),
               implementsNames: [],
             });
           }
@@ -434,7 +430,7 @@ export function parsePythonContent(
       if (!nameNode) continue;
       const fnName = nameNode.text;
       const fnBodyNode = firstChildOfType(fnNode, 'block');
-      const callMap = new Map<string, number>();
+      const callMap: CallCollector = new Map();
       if (fnBodyNode) collectCalls(fnBodyNode, callMap);
       symbols.push({
         id: `${fileId}#${fnName}`,
@@ -443,7 +439,7 @@ export function parsePythonContent(
         startLine: node.startPosition.row + 1,
         endLine: node.endPosition.row + 1,
         isExported: isPublicName(fnName),
-        calls: callsFromMap(callMap),
+        calls: callsFromCollector(callMap),
         implementsNames: [],
       });
       continue;
@@ -477,7 +473,9 @@ export function parsePythonContent(
     imports: [...new Set(imports)],
     exports: [...new Set(exports)],
     hasDefaultExport: false,
-    symbols,
+    // Same-file calls: `self.m()` → this class's method, bare `f()` → a top-level
+    // function/class here. Other receivers stay bare (see local-calls.ts).
+    symbols: qualifyLocalCalls(symbols, PY_LOCAL_CALLS),
     djangoConventionRefs: djangoConventionRefs.length > 0 ? djangoConventionRefs : undefined,
     submoduleImportCandidates: submoduleCandidates.length > 0 ? [...new Set(submoduleCandidates)] : undefined,
   };

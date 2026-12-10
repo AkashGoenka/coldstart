@@ -18,16 +18,24 @@ import {
 // Returns up to CALLERS_CAP unique caller files, each with up to a few example
 // caller-symbol/line pairs.
 const CALLERS_CAP = 12;
+// `--view callers` on a god-file: most-called symbols listed up to these caps;
+// the rest are named and reachable via --match.
+const CALLERS_VIEW_SYMBOL_CAP = 25;
+const CALLERS_VIEW_CHAR_BUDGET = 8000; // ~2k tokens of caller lines
 const CALL_LINES_PER_CALLER_FILE = 3;
+// Default (the full gs page): exported symbols, callers in OTHER files only.
+// `--symbol` passes `symbolIds` (the requested symbols, exported or not — Python
+// and Ruby methods are never "exported") and `includeSameFile` (QuerySet.filter
+// → QuerySet._filter_or_exclude is often the only caller there is).
 function buildCallersForFile(
   fileId: string,
   file: IndexedFile,
   index: CodebaseIndex,
+  opts: { symbolIds?: ReadonlySet<string>; includeSameFile?: boolean } = {},
 ): { exportedSymbol: string; callers: string[] }[] {
-  // Build a map: exported symbolId → list of incoming calls (caller symbolId + line)
-  const exportedIds = new Set(
-    file.symbols.filter(s => s.isExported).map(s => s.id),
-  );
+  // Build a map: target symbolId → list of incoming calls (caller symbolId + line)
+  const targetOf = (s: SymbolNode): boolean => (opts.symbolIds ? opts.symbolIds.has(s.id) : s.isExported);
+  const exportedIds = new Set(file.symbols.filter(targetOf).map(s => s.id));
   if (exportedIds.size === 0) return [];
 
   // exportedSymbolId → caller fileId → [caller info]
@@ -45,8 +53,9 @@ function buildCallersForFile(
     if (!exportedIds.has(edge.to)) continue;
 
     const fromInfo = info().get(edge.from);
-    // Skip self-references inside the target file
-    if (fromInfo?.file === file.relativePath) continue;
+    // Skip self-references inside the target file (unless asked for) and recursion
+    if (edge.from === edge.to) continue;
+    if (!opts.includeSameFile && fromInfo?.file === file.relativePath) continue;
     const callerFile = fromInfo?.file;
     const callerName = fromInfo?.name ?? edge.from;
     if (!callerFile) continue;
@@ -59,7 +68,7 @@ function buildCallersForFile(
 
   const out: { exportedSymbol: string; callers: string[] }[] = [];
   for (const sym of file.symbols) {
-    if (!sym.isExported) continue;
+    if (!targetOf(sym)) continue;
     const perFile = callsTo.get(sym.id);
     if (!perFile || perFile.size === 0) continue;
 
@@ -70,11 +79,13 @@ function buildCallersForFile(
         truncated += 1;
         continue;
       }
+      // Same-file callers drop the path (the page header already names the file).
+      const here = callerFile === file.relativePath;
       const samples = callsList.slice(0, CALL_LINES_PER_CALLER_FILE).map(c => {
         if (typeof c.line === 'number' && c.line > 0) {
-          return `${callerFile}:${c.line} (${c.symbolName})`;
+          return here ? `L${c.line} (${c.symbolName})` : `${callerFile}:${c.line} (${c.symbolName})`;
         }
-        return `${callerFile} (${c.symbolName})`;
+        return here ? `(${c.symbolName})` : `${callerFile} (${c.symbolName})`;
       });
       const extra = callsList.length - samples.length;
       callers.push(samples.join('; ') + (extra > 0 ? ` +${extra} more` : ''));
@@ -177,10 +188,15 @@ export function handleGetStructure(
   const wantInlineCallers = view === 'full';
   const wantExpandedCallers = view === 'callers';
 
-  // Pre-compute callers once if any caller view is on
+  // Pre-compute callers once if any caller view is on. The full page keeps
+  // exported symbols + other-file callers (orientation; measured +6-30% if it
+  // listed everything). `--view callers` is an explicit ask, so it gets every
+  // symbol (Python/Ruby methods are never "exported") and same-file callers.
   let callersByName: Map<string, string[]> | null = null;
   if (wantInlineCallers || wantExpandedCallers) {
-    const perSym = buildCallersForFile(fileId, file, index);
+    const perSym = wantExpandedCallers
+      ? buildCallersForFile(fileId, file, index, { symbolIds: new Set(file.symbols.map(s => s.id)), includeSameFile: true })
+      : buildCallersForFile(fileId, file, index);
     callersByName = new Map();
     for (const entry of perSym) {
       callersByName.set(entry.exportedSymbol, entry.callers);
@@ -493,16 +509,40 @@ export function handleGetStructure(
     let totalSyms = 0;
     let shownSyms = 0;
     lines.push('');
-    lines.push('Callers (per exported symbol):');
+    lines.push('Callers (per symbol; same-file callers shown as L<line>):');
+    const matched: [string, string[]][] = [];
     for (const [symName, callers] of callersByName) {
       totalSyms++;
       if (matchPredicate && !matchPredicate(symName)) continue;
+      matched.push([symName, callers]);
+    }
+    // God-files: most-called symbols first (caller-file count, then source order),
+    // until a symbol cap or a size budget is hit, so one explicit callers call
+    // stays bounded (Kafka QueryResult.java was ~9k tokens: 12 caller files per
+    // symbol, long paths). The rest are named; --match reaches them.
+    const ranked = matched.map((m, i) => ({ m, i, n: m[1].length }))
+      .sort((a, b) => b.n - a.n || a.i - b.i)
+      .map(x => x.m);
+    const shown: [string, string[]][] = [];
+    let chars = 0;
+    for (const entry of ranked) {
+      if (shown.length >= CALLERS_VIEW_SYMBOL_CAP) break;
+      const size = entry[0].length + entry[1].reduce((a, c) => a + c.length + 5, 3);
+      if (shown.length > 0 && chars + size > CALLERS_VIEW_CHAR_BUDGET) break;
+      shown.push(entry);
+      chars += size;
+    }
+    for (const [symName, callers] of shown) {
       shownSyms++;
       lines.push(`  ${symName}:`);
       for (const c of callers) lines.push(`    ${c}`);
     }
+    if (matched.length > shown.length) {
+      const rest = matched.filter(m => !shown.includes(m)).map(m => m[0]);
+      lines.push(`  … [+${rest.length} more symbols with callers: ${rest.slice(0, 20).join(', ')}${rest.length > 20 ? ', …' : ''} — narrow with \`--match\`]`);
+    }
     if (totalSyms === 0) {
-      lines.push('  (no symbol-level callers indexed — no exported symbols, no member-expression call sites, or no callers exist)');
+      lines.push('  (no symbol-level callers indexed — no resolvable call sites, or no callers exist)');
     } else if (matchPredicate && shownSyms === 0) {
       lines.push(`  (0 of ${totalSyms} symbols with callers match "${params.match}")`);
     }
@@ -840,9 +880,11 @@ function renderSymbolSlice(
     return methodMatch ?? renderContentMatch(file, spec, allLines);
   }
 
-  // Caller pointers: reuse the file-level builder (exported symbols only).
+  // Caller pointers: the file-level builder, scoped to the requested symbols
+  // (exported or not) and including callers in this same file.
   const callersByName = new Map<string, string[]>();
-  for (const entry of buildCallersForFile(fileId, file, index)) {
+  const sliceIds = new Set(wanted.slice(0, SLICE_SYMBOL_CAP).map(s => s.id));
+  for (const entry of buildCallersForFile(fileId, file, index, { symbolIds: sliceIds, includeSameFile: true })) {
     callersByName.set(entry.exportedSymbol, entry.callers);
   }
   // Callee pointers: resolve this symbol's outgoing calls edges → target location.
@@ -861,8 +903,11 @@ function renderSymbolSlice(
       const meta = symInfo.get(edge.to);
       if (!meta) continue;
       const loc = locById.get(edge.to);
+      // Same-file callees drop the path (the page header already names the file).
       out.push(loc
-        ? `${meta.name} → ${loc.rel} [L${loc.start}-${loc.end}]`
+        ? (loc.rel === file.relativePath
+          ? `${meta.name} [L${loc.start}-${loc.end}]`
+          : `${meta.name} → ${loc.rel} [L${loc.start}-${loc.end}]`)
         : `${meta.name} → ${meta.file}`);
       if (out.length >= SLICE_CALLEE_CAP) break;
     }
