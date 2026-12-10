@@ -3,7 +3,7 @@ import { relative, extname } from 'node:path';
 import type { CodebaseIndex, IndexedFile, ParsedFile, Language } from '../types.js';
 import { EXTENSION_TO_LANGUAGE, isUnderExcludedDir } from '../constants.js';
 import { parseFile, buildFileId, reportParseTimeout } from './parser.js';
-import { buildFileDomains, isTestPath } from './tokenize.js';
+import { isTestPath } from './tokenize.js';
 import { resolveImportsForFiles, buildPackageIndex } from './resolvers/index.js';
 import { buildSymbolEdges } from './symbol-edges.js';
 import { buildContentTokenPostings } from './content-tokens.js';
@@ -12,6 +12,8 @@ import { addRailsSyntheticEdges } from './rails-synthetic.js';
 import { addLaravelSyntheticEdges } from './laravel-synthetic.js';
 import { addCSharpSyntheticEdges } from './csharp-synthetic.js';
 import { addDjangoSyntheticEdges } from './django-synthetic.js';
+import { hydrateFiles } from '../cache/disk-cache.js';
+import { pagerOf, patchContentPostings } from '../cache/light.js';
 
 /**
  * Incrementally patches the in-memory index for a set of changed files.
@@ -24,7 +26,6 @@ import { addDjangoSyntheticEdges } from './django-synthetic.js';
  * - Deletion removes both outgoing AND incoming flat edges, plus fileId from
  *   every importer's outEdges array (no stale graph pointers).
  * - inEdges of import targets are updated via set-diff (no duplicates).
- * - tokenDocFreq is patched via per-file token diff.
  * - symbolEdges are replaced wholesale for each changed file.
  * - importedByCount and transitiveImportedByCount are recomputed at the end.
  */
@@ -100,6 +101,12 @@ export async function patchIndex(
     plans.set(fileId, { absPath, fileId, plan: { action: 'update', parsed, lang, relPath } });
   }
 
+  // Paged (keeper) index: the files about to be stripped or replaced must be full — Phase 1 reads their
+  // contentTokens (Phase 8). Every other step reads only light fields (src/cache/light.ts).
+  const pager = pagerOf(index);
+  await hydrateFiles(index, [...plans.values()].filter((p) => p.plan.action !== 'skip').map((p) => p.fileId));
+  const removedFiles: IndexedFile[] = [];
+
   // -------------------------------------------------------------------------
   // Phase 1: Strip old data — only for files planned as 'delete' or 'update'
   // -------------------------------------------------------------------------
@@ -109,6 +116,7 @@ export async function patchIndex(
     affectedIds.add(fileId);
     const oldFile = index.files.get(fileId);
     if (!oldFile) continue; // new file — nothing old to remove
+    removedFiles.push(oldFile);
 
     // Remove outgoing flat edges (from === fileId)
     index.edges = index.edges.filter(e => e.from !== fileId);
@@ -123,15 +131,6 @@ export async function patchIndex(
       }
     }
     index.outEdges.set(fileId, []);
-
-    // Decrement tokenDocFreq for old file's tokens (skip barrel files)
-    if (!oldFile.isBarrel) {
-      for (const token of Object.keys(oldFile.domainMap)) {
-        const count = index.tokenDocFreq.get(token) ?? 0;
-        if (count <= 1) index.tokenDocFreq.delete(token);
-        else index.tokenDocFreq.set(token, count - 1);
-      }
-    }
 
     // Remove symbolEdges originating from this file or its symbols
     const prefix = fileId + '#';
@@ -173,6 +172,7 @@ export async function patchIndex(
     }
 
     index.files.delete(fileId);
+    pager?.order.delete(fileId);
     index.outEdges.delete(fileId);
     index.inEdges.delete(fileId);
     fileIdSet.delete(fileId);
@@ -190,13 +190,14 @@ export async function patchIndex(
 
     const newFile: IndexedFile = {
       ...baseIndexedFile(fileId, absPath, relPath, lang, parsed),
-      domainMap: buildFileDomains(relPath, parsed.exports),
       importedByCount: oldFile?.importedByCount ?? 0,
       transitiveImportedByCount: oldFile?.transitiveImportedByCount ?? 0,
       isBarrel: false,
       isTestFile: isTestPath(relPath),
     };
 
+    // A new id enters the Map at the end, so it sorts after every file already there (light.ts Pager.order).
+    if (pager && !pager.order.has(fileId)) pager.order.set(fileId, pager.nextOrder++);
     index.files.set(fileId, newFile);
     fileIdSet.add(fileId);
     if (!index.inEdges.has(fileId)) index.inEdges.set(fileId, []);
@@ -230,7 +231,7 @@ export async function patchIndex(
     }
 
     // -----------------------------------------------------------------------
-    // Phase 5: Barrel detection + tokenDocFreq + symbolEdges for new files
+    // Phase 5: Barrel detection + symbolEdges for new files
     // -----------------------------------------------------------------------
     for (const file of newFiles) {
       if (file.language === 'typescript' || file.language === 'javascript') {
@@ -239,21 +240,6 @@ export async function patchIndex(
           (index.inEdges.get(file.id)?.length ?? 0) > 1 &&
           file.exports.length > 0
         );
-        if (file.isBarrel) {
-          for (const [token, ev] of Object.entries(file.domainMap)) {
-            if (ev.filename === 0 && ev.path === 0) {
-              delete file.domainMap[token];
-            } else {
-              file.domainMap[token] = { ...ev, symbol: 0 };
-            }
-          }
-        }
-      }
-
-      if (!file.isBarrel) {
-        for (const token of Object.keys(file.domainMap)) {
-          index.tokenDocFreq.set(token, (index.tokenDocFreq.get(token) ?? 0) + 1);
-        }
       }
 
       for (const edge of buildSymbolEdges([file], index.outEdges, index.files, index.inEdges)) {
@@ -326,7 +312,8 @@ export async function patchIndex(
   // Phase 8: Rebuild content-token postings (cheap full pass — df window 2–5
   // means almost any edit can move tokens in or out of the postings)
   // -------------------------------------------------------------------------
-  index.contentTokenPostings = buildContentTokenPostings(index.files.values());
+  if (pager) patchContentPostings(index, pager, removedFiles, newFiles);
+  else index.contentTokenPostings = buildContentTokenPostings(index.files.values());
 
   index.indexedAt = Date.now();
 }

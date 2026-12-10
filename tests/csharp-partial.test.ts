@@ -6,7 +6,7 @@ import { parseFile, buildFileId } from '../src/indexer/parser.js';
 import { resolveImports } from '../src/indexer/resolvers/index.js';
 import { buildGraph } from '../src/indexer/graph.js';
 import { addCSharpSyntheticEdges } from '../src/indexer/csharp-synthetic.js';
-import { buildFileDomains, isTestPath } from '../src/indexer/tokenize.js';
+import { isTestPath } from '../src/indexer/tokenize.js';
 import type { CodebaseIndex, IndexedFile } from '../src/types.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -27,7 +27,6 @@ async function buildCSharpTestIndex(rootDir: string): Promise<CodebaseIndex> {
           path: wf.absolutePath,
           relativePath: wf.relativePath,
           language: wf.language,
-          domainMap: buildFileDomains(wf.relativePath, parsed.exports),
           exports: parsed.exports,
           hasDefaultExport: parsed.hasDefaultExport,
           imports: parsed.imports,
@@ -66,7 +65,6 @@ async function buildCSharpTestIndex(rootDir: string): Promise<CodebaseIndex> {
     edges,
     outEdges,
     inEdges,
-    tokenDocFreq: new Map(),
     indexedAt: Date.now(),
     gitHead: '',
   };

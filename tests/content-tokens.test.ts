@@ -31,7 +31,6 @@ function makeFile(spec: FileSpec): IndexedFile {
     path: spec.path ?? '/nonexistent/' + spec.id,
     relativePath: spec.id,
     language: spec.language ?? 'python',
-    domainMap: spec.domainMap ?? {},
     exports: spec.exports ?? [],
     hasDefaultExport: false,
     imports: spec.imports ?? [],
@@ -59,12 +58,6 @@ function makeIndex(specs: FileSpec[], edges: Edge[] = []): CodebaseIndex {
     outEdges.get(e.from)!.push(e.to);
     inEdges.get(e.to)!.push(e.from);
   }
-  const tokenDocFreq = new Map<string, number>();
-  for (const f of files.values()) {
-    for (const t of Object.keys(f.domainMap)) {
-      tokenDocFreq.set(t, (tokenDocFreq.get(t) ?? 0) + 1);
-    }
-  }
   return {
     rootDir: '/',
     files,
@@ -72,7 +65,6 @@ function makeIndex(specs: FileSpec[], edges: Edge[] = []): CodebaseIndex {
     symbolEdges: [],
     outEdges,
     inEdges,
-    tokenDocFreq,
     contentTokenPostings: buildContentTokenPostings(files.values()),
     indexedAt: Date.now(),
     gitHead: '',

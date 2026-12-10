@@ -45,7 +45,13 @@ export async function ensureKeeper(finalRoot: string): Promise<void> {
       const entry = process.argv[1];
       const child = spawn(
         process.execPath,
-        [entry, '--root', finalRoot, '--daemon', '--quiet'],
+        // V8 keeps every heap page that load/patch garbage ever passed through. On the paged keeper (JMRI, macOS
+        // footprint, 2026-12-10): no flags 400 MB after load; --max-semi-space-size=1 (young generation capped,
+        // it grew to ~60 MB and stayed) 310; + --optimize-for-size 200, and after a full rebuild 219 instead of 431.
+        // Cost: patches ~5–10% slower, saves ~100 ms more wall. Full builds run in a child WITHOUT these flags
+        // (index.ts runBuildChild): the build wants V8's defaults. --expose-gc: the idle parser unload
+        // (index-manager.ts armParserUnload) forces one GC so the dropped wasm memory is actually returned.
+        ['--max-semi-space-size=1', '--optimize-for-size', '--expose-gc', entry, '--root', finalRoot, '--daemon', '--quiet'],
         { detached: true, stdio: 'ignore', windowsHide: true },
       );
       child.unref();

@@ -54,6 +54,7 @@
     "dev": "tsc --watch",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:failures": "node scripts/test-failures.mjs",
     "build:native": "napi build --cwd crates/find --platform --release --esm --js index.js --dts index.d.ts --output-dir ../../native",
     "prepublishOnly": "node scripts/check-native-binaries.mjs"
   },

@@ -244,7 +244,7 @@ describe('coChangePartnersFor', () => {
 function makeFile(id: string): IndexedFile {
   return {
     id, path: '/nonexistent/' + id, relativePath: id, language: 'python',
-    domainMap: {}, exports: [], hasDefaultExport: false, imports: [], hash: 'h',
+    exports: [], hasDefaultExport: false, imports: [], hash: 'h',
     lineCount: 10, tokenEstimate: 10, importedByCount: 0, transitiveImportedByCount: 0,
     isBarrel: false, isTestFile: false, symbols: [],
   };
@@ -258,7 +258,7 @@ function makeIndex(ids: string[], edges: Array<{ from: string; to: string }> = [
   for (const e of edges) { outEdges.get(e.from)!.push(e.to); inEdges.get(e.to)!.push(e.from); }
   return {
     rootDir: '/', files, edges: edges as CodebaseIndex['edges'], symbolEdges: [],
-    outEdges, inEdges, tokenDocFreq: new Map(), contentTokenPostings: new Map(),
+    outEdges, inEdges, contentTokenPostings: new Map(),
     indexedAt: Date.now(), gitHead: '',
   };
 }

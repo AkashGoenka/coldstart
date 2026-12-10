@@ -67,7 +67,7 @@ export const EXTENSION_TO_LANGUAGE: Record<string, Language> = {
   ".erb": "erb",
   ".haml": "haml",
   ".slim": "slim",
-  // Token-only indexing: filename + path tokens feed domainMap; no AST parsing.
+  // Token-only indexing: indexed by path; no AST parsing.
   // Lets GO surface templates, stylesheets, config, and docs that name a concept
   // even though their bodies aren't indexed.
   ".htm": "html",
@@ -144,7 +144,7 @@ export function isUnderExcludedDir(relPath: string): boolean {
 // 18.3.0: C++ indexes inside include guards / #if branches, drops forward declarations,
 // names out-of-line `Svc::m` by its class, and maps calls through a header to the .cpp
 // definition (new per-file field `cppDeclarations`, carried in the build segment extras).
-export const CACHE_VERSION = "19.0.0";
+export const CACHE_VERSION = "20.0.0";
 
 // Incremental patch threshold: if <= this many files changed, patch in place.
 // Above this, trigger a full rebuild. Relative to repo size — patching is

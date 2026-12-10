@@ -2,8 +2,8 @@
  * AngularJS 1.x symbol extractor.
  *
  * Extracts registered component names and exposed methods from AngularJS
- * module declarations. Results are returned as pseudo-export strings so they
- * flow into buildFileDomains as 'symbol' source tokens.
+ * module declarations. Results are returned as pseudo-export strings, so they
+ * resolve cross-file calls like any other export.
  *
  * Detected patterns:
  *   .controller('UserController', ...)  → 'UserController'

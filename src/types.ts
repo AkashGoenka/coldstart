@@ -1,7 +1,5 @@
 // All shared interfaces and types for coldstart
 
-export type DomainEvidence = { filename: number; path: number; symbol: number };
-
 export type Language =
   | 'typescript'
   | 'javascript'
@@ -82,7 +80,6 @@ export interface IndexedFile {
   path: string;             // absolute path
   relativePath: string;     // relative to root
   language: Language;
-  domainMap: Record<string, DomainEvidence>;  // token → evidence counts per source
   exports: string[];        // named exports extracted by parser
   hasDefaultExport: boolean;
   imports: string[];        // raw import specifiers
@@ -122,7 +119,6 @@ export interface CodebaseIndex {
   symbolEdges: SymbolEdge[];             // symbol-level edges (calls, extends, implements, exports)
   outEdges: Map<string, string[]>;       // fileId → [fileId] (imports)
   inEdges: Map<string, string[]>;        // fileId → [fileId] (importers)
-  tokenDocFreq: Map<string, number>;     // token → number of files containing that token (for IDF scoring)
   contentTokenPostings: Map<string, string[]>;  // rare content token (df 2–5) → fileIds; derived from files' contentTokens, rebuilt on load/patch
   indexedAt: number;                    // Date.now()
   gitHead: string;                      // HEAD commit hash or ''

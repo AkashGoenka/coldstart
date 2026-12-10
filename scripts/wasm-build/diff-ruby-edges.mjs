@@ -22,7 +22,7 @@ for (let i = 0; i < walked.length; i += 100) {
       if (!parsed) return;
       indexedFiles.push({
         ...baseIndexedFile(id, wf.absolutePath, wf.relativePath, wf.language, parsed),
-        domainMap: {}, importedByCount: 0, transitiveImportedByCount: 0, isBarrel: false, isTestFile: false,
+        importedByCount: 0, transitiveImportedByCount: 0, isBarrel: false, isTestFile: false,
       });
     } catch { /* skip */ }
   }));

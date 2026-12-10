@@ -70,7 +70,7 @@ beforeAll(async () => {
     if (!p) throw new Error(`parse failed: ${rel}`);
     files.push({
       ...baseIndexedFile(id, join(dir, rel), rel, 'cpp', p),
-      domainMap: {}, importedByCount: 0, transitiveImportedByCount: 0, isBarrel: false, isTestFile: isTestPath(rel),
+      importedByCount: 0, transitiveImportedByCount: 0, isBarrel: false, isTestFile: isTestPath(rel),
     });
   }
   const { edges: imports } = await resolveImports(files, dir);
@@ -102,7 +102,7 @@ describe('C++ call through a header → definition in a .cpp', () => {
     const files: IndexedFile[] = [];
     for (const rel of Object.keys(SOURCES)) {
       const p = await parseFile(join(dir, rel), 'cpp', rel);
-      files.push({ ...baseIndexedFile(rel, join(dir, rel), rel, 'cpp', p!), domainMap: {}, importedByCount: 0, transitiveImportedByCount: 0, isBarrel: false, isTestFile: false });
+      files.push({ ...baseIndexedFile(rel, join(dir, rel), rel, 'cpp', p!), importedByCount: 0, transitiveImportedByCount: 0, isBarrel: false, isTestFile: false });
     }
     const { edges: imports } = await resolveImports(files, dir);
     const { outEdges } = buildGraph(files.map(f => f.id), imports);

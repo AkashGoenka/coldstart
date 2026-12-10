@@ -24,6 +24,7 @@ import '../hooks/regex-engine.mjs';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { statSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { walkDirectory } from './indexer/walker.js';
 import { parseFile, buildFileId, reportParseTimeout } from './indexer/parser.js';
 import { resolveImports } from './indexer/resolvers/index.js';
@@ -32,7 +33,7 @@ import { addLaravelSyntheticEdges } from './indexer/laravel-synthetic.js';
 import { addCSharpSyntheticEdges } from './indexer/csharp-synthetic.js';
 import { addDjangoSyntheticEdges } from './indexer/django-synthetic.js';
 import { buildGraph } from './indexer/graph.js';
-import { buildFileDomains, isTestPath } from './indexer/tokenize.js';
+import { isTestPath } from './indexer/tokenize.js';
 import { baseIndexedFile } from './indexer/indexed-file.js';
 import { buildContentTokenPostings } from './indexer/content-tokens.js';
 import { buildSymbolEdges } from './indexer/symbol-edges.js';
@@ -43,7 +44,7 @@ import { lintIndexInvariants } from './indexer/invariants.js';
 import { updateKeeperState, appendRepairLog } from './keeper-state.js';
 import { markInflight, clearInflight, readStaleInflight, describeInflight } from './inflight.js';
 import { patchThreshold } from './constants.js';
-import { loadCachedIndex, saveCachedIndex, getCacheDir, updateCachedGitHead, ensureSketches } from './cache/disk-cache.js';
+import { loadCachedIndex, loadCachedIndexPaged, saveCachedIndex, getCacheDir, updateCachedGitHead, ensureSketches } from './cache/disk-cache.js';
 import { notifySketchesSaved } from './embedder/notify.js';
 import { startMCPServer } from './server/mcp.js';
 import { IndexManager } from './index-manager.js';
@@ -68,6 +69,7 @@ function parseArgs(argv: string[]): {
   daemon: boolean;
   noDaemon: boolean;
   probe: boolean;
+  buildOnce: boolean;
 } {
   const args = argv.slice(2);
   let root = '.';
@@ -80,6 +82,7 @@ function parseArgs(argv: string[]): {
   let daemon = false;
   let noDaemon = false;
   let probe = false;
+  let buildOnce = false;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -112,10 +115,13 @@ function parseArgs(argv: string[]): {
       case '--probe':
         probe = true;
         break;
+      case '--build-once':
+        buildOnce = true;
+        break;
     }
   }
 
-  return { root, rootExplicit, excludes, includes, cacheDir, quiet, noCache, daemon, noDaemon, probe };
+  return { root, rootExplicit, excludes, includes, cacheDir, quiet, noCache, daemon, noDaemon, probe, buildOnce };
 }
 
 // ---------------------------------------------------------------------------
@@ -179,7 +185,6 @@ export async function buildIndex(
 
           const file: IndexedFile = {
             ...baseIndexedFile(id, wf.absolutePath, wf.relativePath, wf.language, parsed),
-            domainMap: buildFileDomains(wf.relativePath, parsed.exports),
             importedByCount: 0,
             transitiveImportedByCount: 0,
             isBarrel: false,
@@ -250,25 +255,6 @@ export async function buildIndex(
     file.transitiveImportedByCount = file.importedByCount;
   }
 
-  for (const file of indexedFiles) {
-    if (!file.isBarrel) continue;
-    for (const [token, ev] of Object.entries(file.domainMap)) {
-      if (ev.filename === 0 && ev.path === 0) {
-        delete file.domainMap[token];
-      } else {
-        file.domainMap[token] = { ...ev, symbol: 0 };
-      }
-    }
-  }
-
-  const tokenDocFreq = new Map<string, number>();
-  for (const file of indexedFiles) {
-    if (file.isBarrel) continue;
-    for (const token of Object.keys(file.domainMap)) {
-      tokenDocFreq.set(token, (tokenDocFreq.get(token) ?? 0) + 1);
-    }
-  }
-
   const contentTokenPostings = buildContentTokenPostings(indexedFiles);
 
   const gitHead = await getGitHead(rootDir);
@@ -296,7 +282,6 @@ export async function buildIndex(
     symbolEdges: allSymbolEdges,
     outEdges,
     inEdges,
-    tokenDocFreq,
     contentTokenPostings,
     indexedAt: Date.now(),
     gitHead,
@@ -338,7 +323,6 @@ async function runProbe(rootDir: string, excludes: string[], includes: string[])
         if (!parsed) return;
         indexedFiles.push({
           ...baseIndexedFile(id, wf.absolutePath, wf.relativePath, wf.language, parsed),
-          domainMap: {},
           importedByCount: 0,
           transitiveImportedByCount: 0,
           isBarrel: false,
@@ -453,6 +437,38 @@ async function runProbe(rootDir: string, excludes: string[], includes: string[])
 }
 
 // ---------------------------------------------------------------------------
+/**
+ * The keeper's full build, in a child process (`--build-once`): it builds, saves the cache and exits; the keeper
+ * then loads the result paged. A full build peaks near 1 GB on a 16k-file repo, and V8 never hands that back,
+ * so building in the keeper would pin its RSS there until it restarts. The child's stderr goes to the keeper's
+ * log. Plain `node` (no keeper V8 flags): the build wants its default young generation.
+ */
+let buildChild: ReturnType<typeof spawn> | null = null;
+// A keeper that exits mid-rebuild (lockfile deleted, binary gone, SIGTERM) takes its build child with it:
+// an orphan would keep building and save over the cache the next keeper is already maintaining.
+process.on('exit', () => { buildChild?.kill(); });
+
+function runBuildChild(
+  root: string, excludes: string[], includes: string[], cacheDir: string | undefined, quiet: boolean,
+): Promise<void> {
+  const args = [process.argv[1], '--build-once', '--root', root];
+  if (cacheDir) args.push('--cache-dir', cacheDir);
+  for (const e of excludes) args.push('--exclude', e);
+  for (const i of includes) args.push('--include', i);
+  if (quiet) args.push('--quiet');
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(process.execPath, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    buildChild = child;
+    child.stderr?.on('data', (d: Buffer) => { process.stderr.write(d); });
+    child.on('error', (err) => { buildChild = null; reject(err); });
+    child.on('exit', (code, signal) => {
+      buildChild = null;
+      if (code === 0) resolvePromise();
+      else reject(new Error(`build child exited with ${signal ?? `code ${code}`}`));
+    });
+  });
+}
+
 // Shared: load from cache or build, then create and return an IndexManager
 // ---------------------------------------------------------------------------
 async function buildManager(
@@ -462,11 +478,20 @@ async function buildManager(
   cacheDir: string | undefined,
   quiet: boolean,
   noCache: boolean,
+  // Keeper only: hold a PAGED index (src/cache/light.ts) and run full builds in a child process. Needs the cache.
+  pagedKeeper = false,
 ): Promise<IndexManager> {
   let index: CodebaseIndex | null = null;
+  const paged = pagedKeeper && !noCache;
+  const childBuild = async (): Promise<CodebaseIndex> => {
+    await runBuildChild(finalRoot, excludes, includes, cacheDir, quiet);
+    const loaded = await loadCachedIndexPaged(finalRoot, cacheDir);
+    if (!loaded) throw new Error('the build child exited without a loadable cache');
+    return loaded;
+  };
 
   if (!noCache) {
-    index = await loadCachedIndex(finalRoot, cacheDir);
+    index = paged ? await loadCachedIndexPaged(finalRoot, cacheDir) : await loadCachedIndex(finalRoot, cacheDir);
     if (index) {
       // Startup reconcile: the cache is trusted but files may have changed
       // while no keeper watched (branch switch, edits, pulls). Patch the
@@ -538,18 +563,23 @@ async function buildManager(
       await updateKeeperState(finalRoot, { inProgress: { kind: 'rebuild', at: Date.now() } }, cacheDir);
     }
     try {
-      index = await buildIndex(finalRoot, excludes, includes, quiet);
-      if (!noCache) {
-        // Named so `init`'s progress line says "saving" rather than going
-        // generic for the seconds a large first save takes.
-        markInflight(finalRoot, 'save', undefined, { baseCacheDir: cacheDir });
-        try {
-          await saveCachedIndex(index, cacheDir);
-          log(quiet, '[coldstart] Index saved to cache');
-        } catch (err) {
-          log(quiet, `[coldstart] Warning: could not save cache: ${err}`);
-        } finally {
-          clearInflight(finalRoot, cacheDir);
+      if (paged) {
+        index = await childBuild(); // the child saved it (and marked the save in-flight itself)
+        log(quiet, '[coldstart] Index built by the build child and loaded (paged)');
+      } else {
+        index = await buildIndex(finalRoot, excludes, includes, quiet);
+        if (!noCache) {
+          // Named so `init`'s progress line says "saving" rather than going
+          // generic for the seconds a large first save takes.
+          markInflight(finalRoot, 'save', undefined, { baseCacheDir: cacheDir });
+          try {
+            await saveCachedIndex(index, cacheDir);
+            log(quiet, '[coldstart] Index saved to cache');
+          } catch (err) {
+            log(quiet, `[coldstart] Warning: could not save cache: ${err}`);
+          } finally {
+            clearInflight(finalRoot, cacheDir);
+          }
         }
       }
     } finally {
@@ -562,7 +592,7 @@ async function buildManager(
 
   const manager = new IndexManager(
     index,
-    () => buildIndex(finalRoot, excludes, includes, quiet),
+    paged ? childBuild : () => buildIndex(finalRoot, excludes, includes, quiet),
     cacheDir,
     noCache,
     quiet,
@@ -637,7 +667,7 @@ async function runKeeper(
   try {
     // buildManager loads-or-builds the index AND starts the watcher, which
     // patches/rebuilds and debounce-saves the cache on every change.
-    manager = await buildManager(finalRoot, excludes, includes, cacheDir, quiet, noCache);
+    manager = await buildManager(finalRoot, excludes, includes, cacheDir, quiet, noCache, true);
     log(quiet, '[coldstart] Keeper index ready — watching for changes');
   } catch (err) {
     log(quiet, `[coldstart] Keeper index build failed: ${err}`);
@@ -883,7 +913,21 @@ async function main(): Promise<void> {
     process.exit(2);
   }
 
-  const { root: cliRoot, rootExplicit, excludes, includes, cacheDir, quiet, noCache, daemon, noDaemon, probe } = parseArgs(process.argv);
+  const { root: cliRoot, rootExplicit, excludes, includes, cacheDir, quiet, noCache, daemon, noDaemon, probe, buildOnce } = parseArgs(process.argv);
+
+  // --build-once: the keeper's rebuild child (runBuildChild). Full build + save, then exit — the build's peak
+  // memory leaves with this process instead of staying in the keeper's RSS for good.
+  if (buildOnce) {
+    const finalRoot = resolve(cliRoot);
+    const index = await buildIndex(finalRoot, excludes, includes, quiet);
+    markInflight(finalRoot, 'save', undefined, { baseCacheDir: cacheDir });
+    try {
+      await saveCachedIndex(index, cacheDir);
+    } finally {
+      clearInflight(finalRoot, cacheDir);
+    }
+    process.exit(0);
+  }
 
   // --probe: one-shot stats dump for the validation harness, then exit.
   if (probe) {

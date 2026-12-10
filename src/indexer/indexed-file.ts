@@ -5,7 +5,7 @@ import type { IndexedFile, Language, ParsedFile } from '../types.js';
 /**
  * The portion of an IndexedFile that is derived purely from identity + the
  * parser output — i.e. every field EXCEPT the five that each call site computes
- * itself: `domainMap`, `isTestFile`, `importedByCount`,
+ * itself: `isTestFile`, `importedByCount`,
  * `transitiveImportedByCount`, `isBarrel`.
  *
  * Three places build IndexedFiles (full index, incremental patch, probe). They
@@ -22,7 +22,7 @@ export function baseIndexedFile(
   parsed: ParsedFile,
 ): Omit<
   IndexedFile,
-  'domainMap' | 'isTestFile' | 'importedByCount' | 'transitiveImportedByCount' | 'isBarrel'
+  'isTestFile' | 'importedByCount' | 'transitiveImportedByCount' | 'isBarrel'
 > {
   // Fingerprint stamped at parse time: the parser just read this exact content,
   // so stat-now describes the bytes the index reflects. Reconcile compares
