@@ -1,16 +1,22 @@
 /**
- * On-disk index cache, format v18 — consumer-scoped gzipped segments.
+ * On-disk index cache, format v19 — consumer-scoped gzipped segments behind a
+ * manifest (v19 added the manifest + compare-don't-track saves; v18 had none).
  *
  * The old format stored one giant JSON blob (132MB on a 16k-file repo) that
  * every reader parsed in full (~900ms) even though `find` needs a fraction of
  * it. v18 splits the index by CONSUMER and interns every file path once:
  *
- *   meta.json          version + gitHead + counts. Written LAST (commit marker).
+ *   meta.json          version + gitHead + counts + gen + chunk size + the
+ *                      MANIFEST (`segments`: name → {file, sha1 of content}).
+ *                      Written LAST (commit marker). Every reader (TS loader,
+ *                      Rust ranker) resolves segment files through it; an
+ *                      unchanged segment keeps pointing at the file an older
+ *                      generation wrote (see saveCachedIndex).
  *   table.json.gz      fileTable: relativePaths[]. Everything else refers to a
  *                      file by its integer index in this table ("fileRef").
  *   core-<n>.json.gz   find+gs: slim per-file tuples (language, line counts,
  *                      import counts, flags, slim symbols WITHOUT calls[],
- *                      contentTokens), chunked 5000 files per segment.
+ *                      contentTokens), chunked FILES_CHUNK_SIZE (512) files per segment.
  *   graph.json.gz      find+gs: file edges, out/in adjacency, contentToken
  *                      postings — all int-ref encoded, SERIALIZED (no longer
  *                      rebuilt on every load).
@@ -49,7 +55,8 @@ const gunzip = promisify(gunzipCb);
 // A FUNCTION, not a const: a module-level const captures the value at import
 // time, so a COLDSTART_HOME set afterwards (tests) would be silently ignored.
 const defaultCacheDir = (): string => join(coldstartHome(), 'indexes');
-const FILES_CHUNK_SIZE = 5000;
+// Files per core/build chunk. Small, so an edit re-encodes and rewrites ~1 chunk, not the repo.
+const FILES_CHUNK_SIZE = 512;
 
 export type LoadProfile = 'find' | 'gs' | 'full';
 
@@ -103,12 +110,11 @@ const RESOLVER_FIELDS = [
 // Save
 // ---------------------------------------------------------------------------
 
-async function writeGz(path: string, data: unknown): Promise<void> {
-  const buf = await gzip(Buffer.from(JSON.stringify(data)));
-  // temp + rename: a reader never sees a half-written segment
-  const tmp = path + '.tmp';
-  await writeFile(tmp, buf);
-  await rename(tmp, path);
+/** meta.json `segments`: logical segment name → the file holding it + the sha1 of its uncompressed content. */
+type Manifest = Record<string, { file: string; h: string }>;
+
+async function exists(path: string): Promise<boolean> {
+  try { await access(path); return true; } catch { return false; }
 }
 
 async function readGz<T>(path: string): Promise<T> {
@@ -171,18 +177,42 @@ export async function saveCachedIndex(
   const dir = getCacheDir(index.rootDir, baseCacheDir);
   await mkdir(dir, { recursive: true });
 
-  // Generations: segments are NEVER overwritten in place. Each save writes a
-  // fresh `g<N>-` set, commits it by writing meta.json (which names the gen)
-  // LAST, then sweeps older generations — keeping the previous one so a
-  // reader that grabbed the old meta moments ago still finds every segment
-  // it needs. Without this, a save racing a load could serve a mixed-
-  // generation index (new file table + old chunk = silently misaligned data).
+  // Generations: a segment file is NEVER overwritten in place. Each save
+  // commits a new generation by writing meta.json LAST; meta.json is the
+  // manifest that names the file holding every segment of that generation.
+  //
+  // Compare, don't track: every segment is encoded from memory on every save
+  // and its content hash compared with the previous manifest's entry. Equal →
+  // the new manifest points at the existing file (possibly written by an older
+  // generation); different → a fresh `g<N>-<name>` file is written. Nothing
+  // records "what changed", so nothing can miss a change: what is on disk is,
+  // by construction, what is in memory. Gzip and the disk write are the
+  // expensive part of a save, and they only happen for segments that differ.
+  //
+  // The sweep keeps every file the new OR the previous manifest names, so a
+  // reader that read the previous meta.json moments ago still finds all of it
+  // (a save racing a load can never serve a mixed-generation index).
   let gen = 1;
+  let prevSegs: Manifest = {};
   try {
-    const old = JSON.parse(await readFile(join(dir, 'meta.json'), 'utf-8')) as { gen?: number };
+    const old = JSON.parse(await readFile(join(dir, 'meta.json'), 'utf-8')) as { gen?: number; version?: string; segments?: Manifest };
     if (typeof old.gen === 'number' && Number.isFinite(old.gen)) gen = old.gen + 1;
+    // Reuse only files written by this exact format.
+    if (old.version === CACHE_VERSION && old.segments) prevSegs = old.segments;
   } catch { /* no prior cache */ }
-  const seg = (name: string): string => join(dir, `g${gen}-${name}`);
+  const segs: Manifest = {};
+  const put = async (name: string, data: unknown, gz: boolean): Promise<void> => {
+    const raw = Buffer.from(typeof data === 'string' ? data : JSON.stringify(data));
+    const h = createHash('sha1').update(raw).digest('base64url');
+    const prev = prevSegs[name];
+    if (prev && prev.h === h && await exists(join(dir, prev.file))) { segs[name] = prev; return; }
+    const file = `g${gen}-${name}`;
+    const path = join(dir, file);
+    // temp + rename: a reader never sees a half-written segment
+    await writeFile(path + '.tmp', gz ? await gzip(raw) : raw);
+    await rename(path + '.tmp', path);
+    segs[name] = { file, h };
+  };
 
   // --- file table + per-file refs -----------------------------------------
   const paths: string[] = [];
@@ -244,8 +274,8 @@ export async function saveCachedIndex(
       });
     }
     const n = start / FILES_CHUNK_SIZE;
-    writes.push(writeGz(seg(`core-${n}.json.gz`), core));
-    writes.push(writeGz(seg(`build-${n}.json.gz`), build));
+    writes.push(put(`core-${n}.json.gz`, core, true));
+    writes.push(put(`build-${n}.json.gz`, build, true));
   }
   for (const id of paths) {
     const f = index.files.get(id)!;
@@ -266,54 +296,66 @@ export async function saveCachedIndex(
   for (const [tok, ids] of index.contentTokenPostings) {
     postings[tok] = ids.map((t) => refOf.get(t)).filter((x): x is number => x !== undefined);
   }
-  writes.push(writeGz(seg('graph.json.gz'), {
+  writes.push(put('graph.json.gz', {
     edges: index.edges
       .filter((e) => refOf.has(e.from) && refOf.has(e.to))
       .map((e): CoreEdge => [refOf.get(e.from)!, refOf.get(e.to)!, e.type, e.specifier]),
     out: adj(index.outEdges),
     in: adj(index.inEdges),
     postings,
-  }));
+  }, true));
 
   // --- callgraph (gs) -------------------------------------------------------
-  writes.push(writeGz(seg('callgraph.json.gz'), {
+  writes.push(put('callgraph.json.gz', {
     symbolEdges: index.symbolEdges.map((e): SlimSymbolEdge => [
       encodeSymRef(e.from), encodeSymRef(e.to),
       SYMBOL_EDGE_TYPES.indexOf(e.type), e.line ?? 0,
     ]),
-  }));
+  }, true));
 
   // --- keeper-only leftovers + table + fingerprints -------------------------
-  writes.push(writeGz(seg('buildmeta.json.gz'), {
+  writes.push(put('buildmeta.json.gz', {
     tokenDocFreq: Object.fromEntries(index.tokenDocFreq),
-  }));
-  writes.push(writeGz(seg('table.json.gz'), { paths }));
-  writes.push(writeFile(seg('fingerprints.json'), JSON.stringify(fps)));
-  // embedder daemon input (docs/embedder-daemon-design.md §2): same generation, so the sweep below owns it
-  writes.push(writeFile(seg('sketches.jsonl'), sketchesJsonl(index)));
+  }, true));
+  writes.push(put('table.json.gz', { paths }, true));
+  // Plain JSON (no gzip CRC to catch a damaged file) — the loader checks it against the manifest hash.
+  writes.push(put('fingerprints.json', fps, false));
+  // Embedder daemon input (docs/embedder-daemon-design.md §2). NOT in the manifest: the daemon reads
+  // `g<gen>-sketches.jsonl` by name, so it is written fresh every generation.
+  writes.push(writeFile(join(dir, `g${gen}-sketches.jsonl`), sketchesJsonl(index)));
 
   await Promise.all(writes);
 
   // meta last = commit marker
-  const meta: CacheMeta & { version: string; gen: number } = {
+  const meta: CacheMeta & { version: string; gen: number; chunk: number; segments: Manifest } = {
     rootDir: index.rootDir,
     gitHead: index.gitHead,
     fileCount: index.files.size,
     timestamp: index.indexedAt,
     version: CACHE_VERSION,
     gen,
+    chunk: FILES_CHUNK_SIZE,
+    segments: segs,
   };
   await writeMetaAtomic(dir, meta);
   cacheSource.set(index, { dir, gen });
 
-  // Sweep AFTER the commit: drop generations older than the previous one,
+  // Sweep AFTER the commit: drop every generation file that neither this
+  // manifest nor the previous one names (sketches: this gen and the previous),
   // plus any pre-generation / legacy-format files. keeper-state.json,
   // repair.jsonl, kb-notes.json and meta.json never match.
+  const keep = new Set<string>([
+    ...Object.values(segs).map((s) => s.file),
+    ...Object.values(prevSegs).map((s) => s.file),
+    `g${gen}-sketches.jsonl`, `g${gen - 1}-sketches.jsonl`,
+  ]);
   try {
     const existing = await readdir(dir);
     const toDelete = existing.filter((f) => {
-      const m = /^g(\d+)-/.exec(f);
-      if (m) return Number(m[1]) <= gen - 2;
+      if (keep.has(f)) return false;
+      const g = /^g(\d+)-/.exec(f);
+      // A current-gen .tmp may be a concurrent ensureSketches; older ones are crashed writes.
+      if (g) return !f.endsWith('.tmp') || Number(g[1]) < gen;
       return f === 'index.json' || f === 'graph.json' || f.startsWith('files-')
         || f.endsWith('.gz') || f.endsWith('.gz.tmp') || f.endsWith('.tmp-meta')
         || f === 'fingerprints.json';
@@ -339,20 +381,26 @@ export async function loadCachedIndex(
 ): Promise<CodebaseIndex | null> {
   const dir = getCacheDir(rootDir, baseCacheDir);
 
-  let meta: CacheMeta & { version?: string; gen?: number };
+  let meta: CacheMeta & { version?: string; gen?: number; chunk?: number; segments?: Manifest };
   try {
-    meta = JSON.parse(await readFile(join(dir, 'meta.json'), 'utf-8')) as CacheMeta & { version?: string; gen?: number };
+    meta = JSON.parse(await readFile(join(dir, 'meta.json'), 'utf-8')) as typeof meta;
   } catch {
     return null;
   }
   if (meta.version !== CACHE_VERSION) return null;
-  // gen-prefixed segment names (absent on pre-generation v18 caches).
-  const seg = (name: string): string =>
-    join(dir, typeof meta.gen === 'number' ? `g${meta.gen}-${name}` : name);
+  const segments = meta.segments;
+  const chunkSize = meta.chunk;
+  if (!segments || !chunkSize) return null;
+  // The manifest names each segment's file; a name it lacks is a corrupt cache → throw → null below.
+  const seg = (name: string): string => {
+    const s = segments[name];
+    if (!s) throw new Error(`manifest has no ${name}`);
+    return join(dir, s.file);
+  };
 
   try {
     const { paths } = await readGz<{ paths: string[] }>(seg('table.json.gz'));
-    const chunkCount = Math.ceil(paths.length / FILES_CHUNK_SIZE);
+    const chunkCount = Math.ceil(paths.length / chunkSize);
 
     // Kick off every segment read for this profile concurrently.
     const coreP = Promise.all(Array.from({ length: chunkCount }, (_v, n) =>
@@ -370,7 +418,13 @@ export async function loadCachedIndex(
       ? readGz<{ tokenDocFreq: Record<string, number> }>(seg('buildmeta.json.gz'))
       : null;
     const fpP = profile === 'full'
-      ? readFile(seg('fingerprints.json'), 'utf-8').then((raw) => JSON.parse(raw) as Array<[number, number]>)
+      ? readFile(seg('fingerprints.json')).then((raw) => {
+          // Plain JSON has no gzip CRC: check it against the manifest so a damaged file reads as a miss.
+          if (createHash('sha1').update(raw).digest('base64url') !== segments['fingerprints.json'].h) {
+            throw new Error('fingerprints.json does not match the manifest');
+          }
+          return JSON.parse(raw.toString('utf8')) as Array<[number, number]>;
+        })
       : null;
 
     const [coreChunks, graph, callgraph, buildChunks, buildMeta, fps] = await Promise.all([
@@ -383,7 +437,7 @@ export async function loadCachedIndex(
       const core = coreChunks[n];
       const build = buildChunks?.[n];
       for (let j = 0; j < core.length; j++) {
-        const idx = n * FILES_CHUNK_SIZE + j;
+        const idx = n * chunkSize + j;
         const rel = paths[idx];
         const [language, lineCount, tokenEstimate, importedByCount, transitiveImportedByCount, flags, slimSymbols, contentTokens] = core[j];
         const b = build?.[j];

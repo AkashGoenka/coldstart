@@ -28,8 +28,6 @@ use rayon::prelude::*;
 use serde::de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde::Deserialize;
 
-/// files per `core-<n>.json.gz` segment (src/cache/disk-cache.ts FILES_CHUNK_SIZE)
-const FILES_CHUNK_SIZE: usize = 5000;
 /// find.ts RARE_FRAC / NAME_W / PATH_W
 const NAME_W: f64 = 3.0;
 const PATH_W: f64 = 2.0;
@@ -48,7 +46,11 @@ fn gunzip_file(p: &Path) -> R<Vec<u8>> {
 }
 
 #[derive(Deserialize)]
-struct Meta { version: Option<String>, r#gen: Option<u32> }
+struct SegEntry { file: String }
+
+/// meta.json: `chunk` = files per core segment, `segments` = manifest (logical name → file), see src/cache/disk-cache.ts.
+#[derive(Deserialize)]
+struct Meta { version: Option<String>, r#gen: Option<u32>, chunk: Option<usize>, segments: Option<HashMap<String, SegEntry>> }
 
 #[derive(Deserialize)]
 struct Table { paths: Vec<String> }
@@ -124,15 +126,16 @@ fn load_index(root: &Path, cache_dir: &Path, cache_version: &str) -> R<Index> {
     if meta.version.as_deref() != Some(cache_version) {
         return Err(format!("cache version {:?} != expected {cache_version}", meta.version));
     }
-    let seg = |name: &str| match meta.r#gen {
-        Some(g) => cache_dir.join(format!("g{g}-{name}")),
-        None => cache_dir.join(name),
+    let segments = meta.segments.as_ref().ok_or("meta.json has no segment manifest")?;
+    let chunk = meta.chunk.filter(|&c| c > 0).ok_or("meta.json has no chunk size")?;
+    let seg = |name: &str| -> R<PathBuf> {
+        segments.get(name).map(|s| cache_dir.join(&s.file)).ok_or_else(|| format!("manifest has no {name}"))
     };
-    let table: Table = serde_json::from_slice(&gunzip_file(&seg("table.json.gz"))?).map_err(|e| format!("table: {e}"))?;
+    let table: Table = serde_json::from_slice(&gunzip_file(&seg("table.json.gz")?)?).map_err(|e| format!("table: {e}"))?;
     let paths = table.paths;
-    let chunks = paths.len().div_ceil(FILES_CHUNK_SIZE);
+    let chunks = paths.len().div_ceil(chunk);
     let core: Vec<Vec<CoreNames>> = (0..chunks).into_par_iter().map(|n| -> R<Vec<CoreNames>> {
-        serde_json::from_slice::<Vec<CoreNames>>(&gunzip_file(&seg(&format!("core-{n}.json.gz")))?).map_err(|e| format!("core-{n}: {e}"))
+        serde_json::from_slice::<Vec<CoreNames>>(&gunzip_file(&seg(&format!("core-{n}.json.gz"))?)?).map_err(|e| format!("core-{n}: {e}"))
     }).collect::<R<_>>()?;
     let core: Vec<CoreNames> = core.into_iter().flatten().collect();
     if core.len() != paths.len() { return Err(format!("core has {} files, table {}", core.len(), paths.len())); }
