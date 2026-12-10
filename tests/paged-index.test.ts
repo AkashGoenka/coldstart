@@ -8,6 +8,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import * as zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
 import { buildIndex } from '../src/index.js';
 import {
   saveCachedIndex, loadCachedIndex, loadCachedIndexPaged, getCacheDir, setChunkSizeForTests,
@@ -19,7 +20,8 @@ import { nativeRank } from '../src/server/native-rank.js';
 import type { CodebaseIndex } from '../src/types.js';
 
 const FIXTURES = ['typescript', 'java', 'cpp', 'python', 'rails-mini', 'csharp-partials', 'laravel-mini'];
-const fixturesDir = path.join(path.dirname(new URL(import.meta.url).pathname), 'fixtures');
+// fileURLToPath, not URL.pathname: on Windows .pathname is '/D:/a/…' and path.join makes it 'D:\\D:\\a\\…'.
+const fixturesDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
 
 const dump = (ix: CodebaseIndex | null): string => {
   if (!ix) throw new Error('cache did not load');
