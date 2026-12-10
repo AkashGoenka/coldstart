@@ -843,6 +843,29 @@ describe('parser — C++', () => {
     expect(syms).toContain('App::LoginRequest');
   });
 
+  it('indexes inside the include guard and #if/#else branches; skips forward declarations', () => {
+    const src = [
+      '#ifndef APP_SVC_H',
+      '#define APP_SVC_H',
+      '#include "util/hash.h"',
+      'class CScript;',
+      'namespace app {',
+      'class Svc { public: void run() {} };',
+      '#ifdef WIN32',
+      'inline int plat() { return 1; }',
+      '#else',
+      'inline int plat_posix() { return 2; }',
+      '#endif',
+      '}',
+      '#endif',
+    ].join('\n');
+    const result = parseCppContent(src, 'src/svc.h');
+    expect(result.imports).toEqual(['util/hash.h']);
+    const names = result.symbols.map(s => s.name);
+    expect(names).toEqual(expect.arrayContaining(['app::Svc', 'Svc::run', 'app::plat', 'app::plat_posix']));
+    expect(names).not.toContain('CScript');
+  });
+
   it('extracts top-level function symbols', async () => {
     const result = await parseFile(join(FIXTURES, 'cpp/auth.cpp'), 'cpp', 'cpp/auth.cpp');
     const fn = result!.symbols.find(s => s.name === 'hashPassword');
@@ -882,7 +905,7 @@ bool AuthService::login(const std::string& email) {
 }
 `;
     const result = parseCppContent(src, 'src/auth.cpp');
-    const fn = result.symbols.find(s => s.name === 'login');
+    const fn = result.symbols.find(s => s.name === 'AuthService::login');
     expect(fn).toBeDefined();
     const validateCall = fn!.calls.find(c => c.name === 'validate');
     const hashCall = fn!.calls.find(c => c.name === 'hash');

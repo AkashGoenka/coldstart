@@ -102,6 +102,7 @@ export interface IndexedFile {
   containerResolutions?: Array<{ targetClass: string; line: number }>;  // PHP only: DI container class references
   djangoConventionRefs?: Array<{ kind: string; value: string }>;  // Python only: Django convention string refs (middleware, auth backends, etc.)
   submoduleImportCandidates?: string[];  // Python only: `from pkg import sub` bonus specifiers — resolve to an edge if a file exists, but a miss is NOT counted as unresolved (most are symbol imports)
+  cppDeclarations?: Array<[string, 0 | 1]>;  // C++ headers only: functions declared without a body, [qualified name, 1 = class member]. symbol-edges.ts maps a call through the header to the definition in a .cpp.
   contentTokens?: Record<string, number>;  // shaped full-body tokens → provenance bits (TOKEN_IN_CODE | TOKEN_IN_STRING); absent for excluded files (vendored, markdown)
   mtimeMs?: number;         // fs.stat at index time — the cheap staleness fingerprint (with sizeBytes)
   sizeBytes?: number;
@@ -150,6 +151,7 @@ export interface ParsedFile {
   containerResolutions?: Array<{ targetClass: string; line: number }>;  // PHP only: DI container class references
   djangoConventionRefs?: Array<{ kind: string; value: string }>;  // Python only: Django convention string refs
   submoduleImportCandidates?: string[];  // Python only: `from pkg import sub` bonus specifiers (see IndexedFile)
+  cppDeclarations?: Array<[string, 0 | 1]>;  // C++ headers only (see IndexedFile)
   contentTokens?: Record<string, number>;  // shaped full-body tokens → provenance bits (see IndexedFile)
   timedOut?: boolean;  // the parse hit the time limit (parse-guard.ts) → indexed by path only
 }

@@ -668,7 +668,7 @@ function resolveSliceSymbols(file: IndexedFile, spec: string): SymbolNode[] {
     const ql = q.toLowerCase();
     const exact = file.symbols.filter(s => s.name.toLowerCase() === ql);
     const lastSeg = exact.length ? exact
-      : file.symbols.filter(s => s.name.toLowerCase().split('.').pop() === ql);
+      : file.symbols.filter(s => s.name.toLowerCase().split(/\.|::/).pop() === ql); // Java `Cls.m`, C++/Rust `Cls::m`
     const tier = lastSeg.length ? lastSeg
       : file.symbols.filter(s => s.name.toLowerCase().includes(ql));
     for (const s of tier) picked.set(s.id, s);

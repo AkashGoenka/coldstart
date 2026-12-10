@@ -441,6 +441,7 @@ function parseByLanguage(
       lineCount,
       tokenEstimate,
       symbols: cppResult.symbols,
+      cppDeclarations: cppResult.cppDeclarations,
     };
   }
 

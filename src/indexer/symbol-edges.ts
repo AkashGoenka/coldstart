@@ -1,5 +1,40 @@
 import type { IndexedFile, SymbolEdge } from '../types.js';
 
+const CPP_SOURCE_RE = /\.(cpp|cc|cxx|c|c\+\+)$/i;
+
+/**
+ * C++: where is a function DECLARED in header `hdr` defined? Callers include the
+ * header, the body lives in a .cpp, so without this a call through a header never
+ * resolves. Candidates: the header's same-stem sibling (`foo.h` → `foo.cpp`), then
+ * the source files that directly #include it (`addrman_impl.h` → `addrman.cpp`,
+ * `include/duckdb/x.hpp` → `src/x.cpp`). Name match: namespaces may be omitted on
+ * either side, a class member's class must match, a free function never matches a
+ * member. More than one defining file (build variants) → null, never a guess.
+ * Audited on bitcoin + duckdb: 20/20 sampled links the right file on each.
+ */
+type CppDef = { id: string; name: string; file: IndexedFile };
+
+function cppDefinitionOf(
+  hdr: IndexedFile, q: string, member: boolean,
+  defsNamed: (last: string) => CppDef[], includers: (hdrId: string) => Set<string>,
+): string | null {
+  const a = q.split('::');
+  const stem = hdr.id.slice(0, hdr.id.lastIndexOf('.') + 1);
+  let sibling: string | null = null, found: string | null = null, foundFile = '', several = false;
+  for (const d of defsNamed(a.at(-1)!)) {
+    const n = d.name;
+    if (!(n === q || n.endsWith('::' + q) || q.endsWith('::' + n))) continue;
+    const b = n.split('::');
+    if (member ? a.at(-2) !== b.at(-2) : b.length > a.length) continue;
+    if (d.file.isTestFile && !hdr.isTestFile) continue;
+    if (d.file.id.startsWith(stem) && !d.file.id.slice(stem.length).includes('/')) { sibling ??= d.id; continue; }
+    if (!includers(hdr.id).has(d.file.id)) continue;
+    if (found && foundFile !== d.file.id) several = true;
+    found ??= d.id; foundFile = foundFile || d.file.id;
+  }
+  return sibling ?? (several ? null : found);
+}
+
 /**
  * Build symbol-level edges for a set of files.
  *
@@ -20,6 +55,9 @@ export function buildSymbolEdges(
   files: IndexedFile[],
   outEdges: Map<string, string[]>,
   allFiles: Map<string, IndexedFile>,
+  // File-level importers (fileId → [fileId that imports it]). Only C++ header →
+  // definition mapping needs it; without it that pass is skipped.
+  inEdges?: Map<string, string[]>,
 ): SymbolEdge[] {
   // Pre-build export lookup: fileId → Set<exportedSymbolName>
   const exportsByFile = new Map<string, Set<string>>();
@@ -48,6 +86,62 @@ export function buildSymbolEdges(
     for (const a of ambiguous) suffixMap.delete(a);
     suffixIndexByFile.set(id, suffixMap);
   }
+
+  // C++ header declarations, by last name segment, built per header on first use.
+  const cppDeclIndex = new Map<string, Map<string, Array<[string, 0 | 1]>>>();
+  const cppDeclsNamed = (hdr: IndexedFile, last: string): Array<[string, 0 | 1]> | undefined => {
+    let m = cppDeclIndex.get(hdr.id);
+    if (!m) {
+      m = new Map();
+      for (const d of hdr.cppDeclarations ?? []) {
+        const k = d[0].slice(d[0].lastIndexOf(':') + 1);
+        (m.get(k) ?? m.set(k, []).get(k)!).push(d);
+      }
+      cppDeclIndex.set(hdr.id, m);
+    }
+    return m.get(last);
+  };
+  const cppDefMemo = new Map<string, string | null>();
+  // Function/method definitions in C++ source files, by last name segment (built once,
+  // on the first header lookup) — bodies in headers already resolve as exports.
+  let cppDefs: Map<string, CppDef[]> | undefined;
+  const cppDefsNamed = (last: string): CppDef[] => {
+    if (!cppDefs) {
+      cppDefs = new Map();
+      for (const f of allFiles.values()) {
+        if (f.language !== 'cpp' || !CPP_SOURCE_RE.test(f.id)) continue;
+        for (const s of f.symbols) {
+          if (s.kind !== 'function' && s.kind !== 'method') continue;
+          const k = s.name.slice(s.name.lastIndexOf(':') + 1);
+          (cppDefs.get(k) ?? cppDefs.set(k, []).get(k)!).push({ id: s.id, name: s.name, file: f });
+        }
+      }
+    }
+    return cppDefs.get(last) ?? [];
+  };
+  const cppIncluders = new Map<string, Set<string>>();
+  const includersOf = (hdrId: string): Set<string> =>
+    cppIncluders.get(hdrId) ?? cppIncluders.set(hdrId, new Set(inEdges?.get(hdrId) ?? [])).get(hdrId)!;
+  // Member name → the classes declaring it, repo-wide. A call `x.Get()` carries no
+  // receiver type, so a member link is made only when ONE class declares the name:
+  // linking `Get` / `IsNull` / `sort` picked the wrong class in ~1 of 6 sampled edges
+  // (bitcoin + duckdb), while every sampled unique-name member link was right.
+  let cppMemberClasses: Map<string, string | null> | undefined;
+  const cppMemberUnique = (name: string, cls: string | undefined): boolean => {
+    if (!cppMemberClasses) {
+      cppMemberClasses = new Map();
+      for (const f of allFiles.values()) {
+        for (const [q, member] of f.cppDeclarations ?? []) {
+          if (member !== 1) continue;
+          const segs = q.split('::');
+          const k = segs.at(-1)!, c = segs.at(-2) ?? '';
+          const prev = cppMemberClasses.get(k);
+          cppMemberClasses.set(k, prev === undefined || prev === c ? c : null);
+        }
+      }
+    }
+    return cls !== undefined && cppMemberClasses.get(name) === cls;
+  };
 
   const edges: SymbolEdge[] = [];
 
@@ -96,6 +190,27 @@ export function buildSymbolEdges(
           if (matchFile && matchFull && !multiple) {
             resolved = `${matchFile}#${matchFull}`;
           }
+        }
+        // Pass 3 (C++): the callee is declared in an included header and defined in a
+        // .cpp. Every declaration reached must map to the same definition.
+        if (!resolved && inEdges && file.language === 'cpp') {
+          let def: string | null = null;
+          let conflict = false;
+          for (const importedId of importedFileIds) {
+            const hdr = allFiles.get(importedId);
+            const decls = hdr?.cppDeclarations ? cppDeclsNamed(hdr, callee) : undefined;
+            if (!hdr || !decls) continue;
+            for (const [q, member] of decls) {
+              if (member === 1 && !cppMemberUnique(callee, q.split('::').at(-2))) continue;
+              const key = `${hdr.id}\0${q}\0${member}`;
+              let d = cppDefMemo.get(key);
+              if (d === undefined) cppDefMemo.set(key, d = cppDefinitionOf(hdr, q, member === 1, cppDefsNamed, includersOf));
+              if (!d) continue;
+              if (def && def !== d) conflict = true;
+              def = d;
+            }
+          }
+          if (def && !conflict && def.slice(0, def.indexOf('#')) !== file.id) resolved = def;
         }
         // A2: drop unresolvable bare-name 'calls' edges. They're noise — query-time
         // lookups always use qualified `fileId#name` ids, so bare-name targets

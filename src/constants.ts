@@ -141,7 +141,10 @@ export function isUnderExcludedDir(relPath: string): boolean {
 // entirely (18.0.0 never shipped beyond dev machines).
 // 18.2.0: Python/Ruby/Java same-file calls qualified to "fileId#Class.method"
 // (local-calls.ts) — format unchanged, bumped so old caches rebuild with the edges.
-export const CACHE_VERSION = "18.2.0";
+// 18.3.0: C++ indexes inside include guards / #if branches, drops forward declarations,
+// names out-of-line `Svc::m` by its class, and maps calls through a header to the .cpp
+// definition (new per-file field `cppDeclarations`, carried in the build segment extras).
+export const CACHE_VERSION = "18.3.0";
 
 // Incremental patch threshold: if <= this many files changed, patch in place.
 // Above this, trigger a full rebuild. Relative to repo size — patching is

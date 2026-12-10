@@ -43,6 +43,13 @@ export interface LocalCallRules {
   exactRecv: ReadonlySet<CallRecv>;
   /** Member separator in symbol names: '.' (default) or '::' (Rust, C++). */
   sep?: string;
+  /** C++: one class can be named `ns::Cls` and `Cls` in the same file (in-class
+   *  members drop the namespace; tree-sitter error recovery can drop a
+   *  `namespace {}`), so after `<cls>::m` the other spelling is tried (a longer
+   *  one only when exactly one symbol has it), before walking out to `ns::m`. */
+  classSuffixes?: boolean;
+  /** C++: an unresolved bare `X(args)` is tried as the constructor `X::X`. */
+  ctorCalls?: boolean;
 }
 
 /** "Class.method" → "Class"; Ruby "Mod::C.self.m" → "Mod::C.self"; Java "Outer.Inner.m" → "Outer.Inner";
@@ -64,24 +71,52 @@ export function qualifyLocalCalls(symbols: SymbolNode[], rules: LocalCallRules):
   for (const s of symbols) if (!idByName.has(s.name)) idByName.set(s.name, s.id);
 
   const sep = rules.sep ?? '.';
+  // classSuffixes: "Cls::m" → the one symbol named "<prefix>::Cls::m" (null = several, never guessed)
+  const bySuffix = new Map<string, string | null>();
+  if (rules.classSuffixes) {
+    for (const s of symbols) {
+      for (let i = s.name.indexOf(sep); i > 0; i = s.name.indexOf(sep, i + sep.length)) {
+        const suf = s.name.slice(i + sep.length);
+        if (!suf.includes(sep)) break; // a bare name is not a class member
+        const prev = bySuffix.get(suf);
+        bySuffix.set(suf, prev === undefined || prev === s.id ? s.id : null);
+      }
+    }
+  }
   return symbols.map(sym => {
     const cls = enclosingClass(sym, sep);
-    const resolve = (c: CallSite): string | undefined => {
-      const recv = c.recv ?? 'other';
+    const resolveName = (name: string, recv: CallRecv): string | undefined => {
       if (cls && (recv === 'self' || (recv === 'bare' && rules.bareInClass))) {
-        const hit = idByName.get(`${cls}${sep}${c.name}`);
+        const hit = idByName.get(`${cls}${sep}${name}`);
         if (hit) return hit;
+        if (rules.classSuffixes) {
+          // the same class written with more namespace (`ns::Cls::m` from `Cls`) …
+          const longer = bySuffix.get(`${cls}${sep}${name}`);
+          if (longer) return longer;
+          // … or with less (`Cls::m` from `ns::Cls`)
+          for (let i = cls.indexOf(sep); i > 0; i = cls.indexOf(sep, i + sep.length)) {
+            const alias = idByName.get(`${cls.slice(i + sep.length)}${sep}${name}`);
+            if (alias) return alias;
+          }
+        }
         if (recv === 'bare' && rules.bareOuterClasses) {
           let p = cls;
           for (let i = p.lastIndexOf(sep); i > 0; i = p.lastIndexOf(sep)) {
             p = p.slice(0, i);
-            const outer = idByName.get(`${p}${sep}${c.name}`);
+            const outer = idByName.get(`${p}${sep}${name}`);
             if (outer) return outer;
           }
         }
       }
-      if (rules.exactRecv.has(recv)) return idByName.get(c.name);
+      if (rules.exactRecv.has(recv)) return idByName.get(name);
       return undefined;
+    };
+    const resolve = (c: CallSite): string | undefined => {
+      const recv = c.recv ?? 'other';
+      const hit = resolveName(c.name, recv);
+      // C++ `X(args)` with no function X here: a constructor `X::X` defined in this file.
+      if (!hit && rules.ctorCalls && recv === 'bare') return resolveName(`${c.name}${sep}${c.name}`, recv);
+      return hit;
     };
 
     const out = new Map<string, CallSite>();

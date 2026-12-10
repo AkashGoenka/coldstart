@@ -256,7 +256,7 @@ export async function patchIndex(
         }
       }
 
-      for (const edge of buildSymbolEdges([file], index.outEdges, index.files)) {
+      for (const edge of buildSymbolEdges([file], index.outEdges, index.files, index.inEdges)) {
         index.symbolEdges.push(edge);
       }
     }

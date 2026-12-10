@@ -96,6 +96,7 @@ const SYMBOL_EDGE_TYPES: SymbolEdgeType[] = ['calls', 'extends', 'implements', '
 const RESOLVER_FIELDS = [
   'constantReferences', 'partialDeclarations', 'eloquentRelations',
   'containerResolutions', 'djangoConventionRefs', 'submoduleImportCandidates',
+  'cppDeclarations',
 ] as const;
 
 // ---------------------------------------------------------------------------
