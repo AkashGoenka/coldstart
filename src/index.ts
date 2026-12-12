@@ -49,7 +49,7 @@ import {
   spillChunk, pageOverSpill, spillChunkSize,
 } from './cache/disk-cache.js';
 import { toLight } from './cache/light.js';
-import { closeLazyIndex, pauseLazyIndex, resumeLazyIndex } from './cache/index-db.js';
+import { closeLazyIndex, lazyIndexIsCurrent, pauseLazyIndex, resumeLazyIndex } from './cache/index-db.js';
 import { resetParsers } from './indexer/extractors/parser-factory.js';
 import { mkdir, rm, readdir } from 'node:fs/promises';
 import { notifySketchesSaved } from './embedder/notify.js';
@@ -897,24 +897,39 @@ export function makeCacheReader(
   const currentMtime = (): number => {
     try { return statSync(metaPath).mtimeMs; } catch { return 0; }
   };
-  // One lazy index shared by the calls in flight; between calls it is paused (no read transaction) and kept while
-  // nothing was committed since (resumeLazyIndex), so its row caches carry over — a fresh one per call made every
-  // call re-read paths + postings and left V8 a heap that settled at ~870 MB on JMRI (vs ~400 resident gz).
+  // One lazy index shared by the calls in flight, handed to a new call only while it is CURRENT (lazyIndexIsCurrent:
+  // nothing committed since its snapshot began) — otherwise the new call gets a fresh one and the old one closes when
+  // its own last call ends. Between calls the live one is paused (no read transaction) and resumed only if still
+  // current, so its row caches carry over — a fresh one per call made every call re-read paths + postings and left
+  // V8 a heap that settled at ~870 MB on JMRI (vs ~400 resident gz).
   let live: CodebaseIndex | null = null;
-  let users = 0;
+  const users = new Map<CodebaseIndex, number>();
   let opening: Promise<CodebaseIndex | null> | null = null;
+  const endUse = (ix: CodebaseIndex): void => {
+    const n = (users.get(ix) ?? 0) - 1;
+    if (n > 0) { users.set(ix, n); return; }
+    users.delete(ix);
+    if (ix === live) pauseLazyIndex(ix); else closeLazyIndex(ix);
+  };
   const acquireLazy = async (): Promise<CodebaseIndex | null> => {
-    if (users === 0 && !opening) {
-      opening = (async () => {
-        if (live && !resumeLazyIndex(live)) { closeLazyIndex(live); live = null; }
-        live ??= await openLazyIndex(finalRoot, cacheDir, 'gs');
-        return live;
-      })();
+    // a few rounds at most: each lost round means a keeper commit landed mid-open; then take the fresh one as is
+    for (let round = 0; ; round++) {
+      if (opening) { await opening; continue; }
+      if (live) {
+        const n = users.get(live) ?? 0;
+        if (round >= 3 || (n > 0 ? lazyIndexIsCurrent(live) : resumeLazyIndex(live))) {
+          users.set(live, n + 1);
+          return live;
+        }
+        const old = live;
+        live = null;
+        if (!users.get(old)) closeLazyIndex(old); // else: closed by its last endUse
+      }
+      opening = openLazyIndex(finalRoot, cacheDir, 'gs', { track: true })
+        .catch(() => null)
+        .then((ix) => { live = ix; opening = null; return ix; });
+      if (!(await opening)) return null;
     }
-    const ix = opening ? await opening : live;
-    opening = null;
-    if (ix) users++;
-    return ix;
   };
   return async () => {
     const lazy = await acquireLazy();
@@ -923,7 +938,7 @@ export function makeCacheReader(
       let done = false;
       return {
         index: lazy, isRebuilding: false,
-        release: () => { if (done) return; done = true; if (--users === 0) pauseLazyIndex(lazy); },
+        release: () => { if (done) return; done = true; endUse(lazy); },
       };
     }
     const m = currentMtime();

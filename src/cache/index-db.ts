@@ -419,9 +419,11 @@ export async function loadIndexDb(dir: string): Promise<CodebaseIndex | null> {
 /**
  * Stamp a new git head (and timestamp) into index.db's meta without a save — updateCachedGitHead's db half, run
  * before it rewrites meta.json (as a save commits the db first). Only when the db holds generation `gen` (the one
- * meta.json names): a db out of sync gets rewritten by the next save anyway. Never throws.
+ * meta.json names): a db out of sync gets rewritten by the next save anyway. Never throws; false = the stamp did not
+ * commit (e.g. the db stayed write-locked past busy_timeout) — the caller must then leave meta.json alone too, or the
+ * two disagree on the head until the next save.
  */
-export async function stampIndexDbHead(dir: string, gen: number | undefined, gitHead: string, timestamp: number): Promise<void> {
+export async function stampIndexDbHead(dir: string, gen: number | undefined, gitHead: string, timestamp: number): Promise<boolean> {
   let db: NativeDb | null = null;
   try {
     db = openDb(await loadDb(), dir, false);
@@ -431,9 +433,11 @@ export async function stampIndexDbHead(dir: string, gen: number | undefined, git
       db.runMany('INSERT OR REPLACE INTO meta VALUES (?,?)', [['gitHead', JSON.stringify(gitHead)], ['timestamp', JSON.stringify(timestamp)]]);
     }
     db.exec('COMMIT');
+    return true;
   } catch (e) {
     logFail(e);
     try { db?.exec('ROLLBACK'); } catch { /* not in a transaction */ }
+    return false;
   } finally {
     try { db?.close(); } catch { /* ignore */ }
   }
@@ -453,8 +457,9 @@ interface LazyHandle {
   files: Map<string, IndexedFile>; prefetch(ids: string[]): void; warm(): void;
   /** No indexed path contains '#', so every symbol id `path#name` names its file unambiguously (computed on first use). */
   hashFree?: boolean;
-  /** `PRAGMA data_version` when this snapshot's transaction began, and the db file's inode (see resumeLazyIndex). */
-  version: number; ino: number; dbPath: string; paused: boolean;
+  /** Tracked snapshots only (a long-lived reader's): the probe connection's `PRAGMA data_version`, read BEFORE this
+   *  snapshot's transaction began, and the db file's inode — see lazyIndexIsCurrent. */
+  version?: number; ino: number; dbPath: string; paused: boolean;
 }
 const lazyHandles = new WeakMap<CodebaseIndex, LazyHandle>();
 
@@ -468,9 +473,20 @@ const FILE_COLS = 'slot, path, language, line_count, token_estimate, imported_by
  * use, import edges only when something touches `edges`. Iterating `files` still works (one query for all rows) — just
  * not lazily. The index holds ONE read transaction until `closeLazyIndex` (or process exit): one save's snapshot.
  */
-export async function openIndexDbLazy(dir: string, profile: 'find' | 'gs'): Promise<{ index: CodebaseIndex; gen: number } | null> {
+export async function openIndexDbLazy(
+  dir: string, profile: 'find' | 'gs', opts: { track?: boolean } = {},
+): Promise<{ index: CodebaseIndex; gen: number } | null> {
   let db: NativeDb;
-  try { db = openDb(await loadDb(), dir, true); } catch { return null; }
+  const dbPath = join(dir, INDEX_DB);
+  // read BEFORE the snapshot begins: a commit in between makes the snapshot newer than its recorded version, which
+  // only costs one needless reopen later (never a stale reuse)
+  const ino = inoOf(dbPath);
+  let probeVersion: number | undefined;
+  try {
+    const Db = await loadDb();
+    if (opts.track) probeVersion = probeDataVersion(Db, dbPath, ino);
+    db = openDb(Db, dir, true);
+  } catch { return null; }
   try {
     db.exec('BEGIN');
     const meta = readMeta(db);
@@ -613,10 +629,9 @@ export async function openIndexDbLazy(dir: string, profile: 'find' | 'gs'): Prom
 
     const files = new LazyFiles();
     const postings = new LazyPostings();
-    const dbPath = join(dir, INDEX_DB);
     const h: LazyHandle = {
       db, slotOf, paths, closed: false, files, prefetch: (ids) => files.prefetch(ids), warm: () => { postings.has(''); },
-      version: db.query('PRAGMA data_version')[0][0] as number, ino: inoOf(dbPath), dbPath, paused: false,
+      version: probeVersion, ino, dbPath, paused: false,
     };
     const index = {
       rootDir,
@@ -750,22 +765,53 @@ export function pauseLazyIndex(index: CodebaseIndex): void {
   try { h.db.exec('COMMIT'); } catch { /* ignore */ }
 }
 
+// One probe connection per db path, never inside a transaction: its `PRAGMA data_version` moves whenever any other
+// connection commits (keeper saves, head stamps — other processes included). A snapshot's OWN connection cannot tell
+// while its read transaction is open (it stays on its snapshot), which is exactly when a shared snapshot must be
+// checked: a call arriving while another is in flight.
+const probes = new Map<string, { db: NativeDb; ino: number }>();
+function probeDataVersion(Db: DbCtor, dbPath: string, ino: number): number {
+  let p = probes.get(dbPath);
+  if (p && p.ino !== ino) { try { p.db.close(); } catch { /* ignore */ } probes.delete(dbPath); p = undefined; }
+  if (!p) {
+    const db = new Db(dbPath, true);
+    db.exec('PRAGMA busy_timeout=10000');
+    p = { db, ino };
+    probes.set(dbPath, p);
+  }
+  return p.db.query('PRAGMA data_version')[0][0] as number;
+}
+
 /**
- * Begin a new read transaction for a paused lazy index. True only when it is the SAME snapshot as before, so every
- * row already cached is still exact: no other connection committed since its transaction began (`PRAGMA data_version`
- * changes on any commit by another connection, the keeper's saves and head stamps included) and index.db is still the
- * same file (a deleted and rewritten cache would leave this connection reading the unlinked one). False → the caller
- * closes it and opens a fresh one.
+ * True when a TRACKED lazy index (openIndexDbLazy(…, { track: true })) is still the db's latest state: no connection
+ * committed since its snapshot began and index.db is still the same file (a deleted and rewritten cache would leave
+ * its connection reading the unlinked one). Works paused or mid-transaction. An untracked index → false.
+ */
+export function lazyIndexIsCurrent(index: CodebaseIndex): boolean {
+  const h = lazyHandles.get(index);
+  if (!h || h.closed || h.version === undefined) return false;
+  const ino = inoOf(h.dbPath);
+  if (ino !== h.ino) return false;
+  try {
+    const p = probes.get(h.dbPath);
+    return p !== undefined && p.ino === ino && (p.db.query('PRAGMA data_version')[0][0] as number) === h.version;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Begin a new read transaction for a paused, tracked lazy index. True only when it is still current
+ * (lazyIndexIsCurrent), so every row already cached is exact; false → the caller closes it and opens a fresh one.
  */
 export function resumeLazyIndex(index: CodebaseIndex): boolean {
   const h = lazyHandles.get(index);
   if (!h || h.closed) return false;
-  if (!h.paused) return true;
+  if (!h.paused) return lazyIndexIsCurrent(index);
   try {
     h.db.exec('BEGIN');
     h.db.query("SELECT v FROM meta WHERE k = 'gen'"); // a read: the snapshot starts here
-    const same = h.db.query('PRAGMA data_version')[0][0] === h.version && inoOf(h.dbPath) === h.ino;
-    if (!same) { h.db.exec('COMMIT'); return false; }
+    if (!lazyIndexIsCurrent(index)) { h.db.exec('COMMIT'); h.paused = true; return false; }
     h.paused = false;
     return true;
   } catch {

@@ -404,7 +404,16 @@ export class IndexManager {
       return;
     }
     this.activeIndex.gitHead = head;
-    if (!this.noCache) await updateCachedGitHead(root, head, this.cacheDir);
+    if (!this.noCache) {
+      try {
+        await updateCachedGitHead(root, head, this.cacheDir);
+      } catch (e) {
+        // the head is already in memory: a save writes it into index.db and meta.json together
+        this.log(`[coldstart] head stamp failed (${e instanceof Error ? e.message : String(e)}) — saving instead`);
+        this.scheduleCacheSave();
+        return;
+      }
+    }
     this.log(`[coldstart] git HEAD moved to ${head.slice(0, 8)} — index already current, head stamped`);
     void this.refreshCoChange(head);
   }

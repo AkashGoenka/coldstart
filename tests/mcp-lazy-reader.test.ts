@@ -7,7 +7,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { buildIndex, makeCacheReader } from '../src/index.js';
 import { saveCachedIndex, loadCachedIndex, getCacheDir, openLazyIndex, updateCachedGitHead } from '../src/cache/disk-cache.js';
-import { pauseLazyIndex, resumeLazyIndex, closeLazyIndex, loadDb } from '../src/cache/index-db.js';
+import { pauseLazyIndex, resumeLazyIndex, closeLazyIndex, loadDb, lazyIndexIsCurrent } from '../src/cache/index-db.js';
 import { patchIndex } from '../src/indexer/patch.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-mcp-lazy-'));
@@ -33,7 +33,7 @@ async function editAndSave(root: string, base: string): Promise<void> {
 describe('paused lazy index snapshots', () => {
   it('resume keeps the snapshot until a save or a head stamp commits', async () => {
     const { root, base } = await repo('pause');
-    const ix = (await openLazyIndex(root, base, 'gs'))!;
+    const ix = (await openLazyIndex(root, base, 'gs', { track: true }))!;
     expect(ix.files.get('src/a.ts')!.symbols.map((s) => s.name)).toEqual(['alpha']);
     pauseLazyIndex(ix);
     expect(resumeLazyIndex(ix)).toBe(true); // nothing committed in between
@@ -49,7 +49,7 @@ describe('paused lazy index snapshots', () => {
     await editAndSave(root, base);
     expect(resumeLazyIndex(ix)).toBe(false);
     closeLazyIndex(ix);
-    const fresh = (await openLazyIndex(root, base, 'gs'))!;
+    const fresh = (await openLazyIndex(root, base, 'gs', { track: true }))!;
     expect(fresh.files.get('src/a.ts')!.symbols.map((s) => s.name)).toEqual(['alpha', 'gamma']);
     pauseLazyIndex(fresh);
 
@@ -83,4 +83,48 @@ describe('MCP cache reader', () => {
     expect(e.index.files.get('src/a.ts')!.symbols.map((s) => s.name)).toEqual(['alpha', 'gamma']);
     e.release?.();
   });
+});
+
+// Found by an adversarial pass (2026-12-12): a call arriving while another is in flight used to share the in-flight
+// snapshot WITHOUT a freshness check, so with overlapping calls a keeper save never reached new calls.
+describe('MCP cache reader, overlapping calls', () => {
+  it('a call that starts after a save sees it even while an older call is still running', async () => {
+    const { root, base } = await repo('overlap');
+    const read = makeCacheReader(root, base, true);
+    const slow = await read(); // still in flight
+    await editAndSave(root, base);
+    expect(lazyIndexIsCurrent(slow.index)).toBe(false);
+    const next = await read();
+    expect(next.index === slow.index).toBe(false);
+    expect(next.index.files.get('src/a.ts')!.symbols.map((s) => s.name)).toEqual(['alpha', 'gamma']);
+    expect(slow.index.files.get('src/a.ts')!.symbols.map((s) => s.name)).toEqual(['alpha']); // its own snapshot, intact
+    slow.release?.(); // the replaced snapshot closes with its last call…
+    next.release?.(); // …the live one pauses
+    const again = await read();
+    expect(again.index === next.index).toBe(true); // nothing committed since: reused
+    again.release?.();
+    const Db = await loadDb();
+    const w = new Db(path.join(getCacheDir(root, base), 'index.db'));
+    // (a TRUNCATE checkpoint also moves data_version — measured — so the reader would reopen after it: safe direction)
+    const [[busy]] = w.query('PRAGMA wal_checkpoint(TRUNCATE)');
+    w.close();
+    expect(busy).toBe(0); // no read transaction left behind
+  });
+});
+
+describe('head stamp while index.db is write-locked', () => {
+  it('fails without touching meta.json, so both files keep agreeing on the head', async () => {
+    const { root, base } = await repo('stamp-locked');
+    const dir = getCacheDir(root, base);
+    const before = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')).gitHead;
+    const Db = await loadDb();
+    const w = new Db(path.join(dir, 'index.db'));
+    w.exec('BEGIN IMMEDIATE'); // another writer mid-save
+    await expect(updateCachedGitHead(root, 'b'.repeat(40), base)).rejects.toThrow(/did not commit/); // after busy_timeout
+    w.exec('ROLLBACK'); w.close();
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')).gitHead).toBe(before);
+    const lazy = (await openLazyIndex(root, base, 'gs'))!;
+    expect(lazy.gitHead).toBe(before);
+    closeLazyIndex(lazy);
+  }, 30_000);
 });

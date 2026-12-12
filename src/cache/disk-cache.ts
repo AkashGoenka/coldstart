@@ -168,7 +168,10 @@ export async function updateCachedGitHead(
   meta.gitHead = gitHead;
   meta.timestamp = Date.now();
   // index.db first (readers of it would otherwise keep the old head), then meta.json — the save's order
-  if (existsSync(join(dir, INDEX_DB))) await stampIndexDbHead(dir, meta.gen as number | undefined, gitHead, meta.timestamp as number);
+  if (existsSync(join(dir, INDEX_DB)) && !(await stampIndexDbHead(dir, meta.gen as number | undefined, gitHead, meta.timestamp as number))) {
+    // both files keep the old head rather than disagree; the caller saves instead (a save stamps both)
+    throw new Error('index.db head stamp did not commit');
+  }
   await writeMetaAtomic(dir, meta);
 }
 
@@ -529,9 +532,11 @@ async function readFingerprints(path: string, h: string): Promise<Array<[number,
  * A lazy read-only index over index.db (one save's snapshot; rows read on demand), or null when there is no db of this
  * format. It holds a read transaction until `closeLazyIndex`: a long-lived reader opens one per call and closes it.
  */
-export async function openLazyIndex(rootDir: string, baseCacheDir: string | undefined, profile: 'find' | 'gs'): Promise<CodebaseIndex | null> {
+export async function openLazyIndex(
+  rootDir: string, baseCacheDir: string | undefined, profile: 'find' | 'gs', opts: { track?: boolean } = {},
+): Promise<CodebaseIndex | null> {
   const dir = getCacheDir(rootDir, baseCacheDir);
-  const lazy = await openIndexDbLazy(dir, profile);
+  const lazy = await openIndexDbLazy(dir, profile, opts);
   if (!lazy) return null;
   cacheSource.set(lazy.index, { dir, gen: lazy.gen });
   return lazy.index;
