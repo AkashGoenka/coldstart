@@ -632,7 +632,8 @@ if (
   }
 }
 
-const { coverage, rank } = nativeBinding
+const { Db, coverage, rank } = nativeBinding
+export { Db }
 export { coverage }
 export { rank }
 export const __napiBindingTarget = __napiLoadedBindingTarget

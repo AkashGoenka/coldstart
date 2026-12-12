@@ -8,6 +8,8 @@
 //!     binary files skipped, UTF-16 BOM transcoded, JS-lowercase case folding incl. U+0130 / U+212A / U+017F)
 //!   - coverage = body hits ∪ name/path hits; score = coverage * 3 + rarity-weighted name/path boost / maxIdf
 //!   - ties broken by ICU root collation, which equals `localeCompare` under the default (en-US / unset) locale
+mod db;
+
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;

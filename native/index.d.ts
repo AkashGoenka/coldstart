@@ -9,6 +9,22 @@
  */
 export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-wasip1'
 
+export declare class Db {
+  /** Open (and create, unless `readonly`) the database at `path`. */
+  constructor(path: string, readonly?: boolean | undefined | null)
+  /** Run one or more `;`-separated statements without parameters (schema, PRAGMA, BEGIN/COMMIT). */
+  exec(sql: string): void
+  /**
+   * Run ONE prepared statement once per row of `rows`. Returns the total number of changed rows. The caller owns the
+   * transaction (BEGIN … COMMIT around it), so a batch costs one prepare and no per-row fsync.
+   */
+  runMany(sql: string, rows: Array<Array<JsVal>>): number
+  /** Run a query; every result row is an array of column values in SELECT order. */
+  query(sql: string, params?: Array<JsVal> | undefined | null): Array<Array<JsVal>>
+  /** Close the connection (idempotent). Later calls throw. */
+  close(): void
+}
+
 /**
  * `rank` over `terms` taken literally (no term parsing: phrases, dots and short terms are kept), same output. For the
  * keeper's absence-note re-check, which needs the files containing each stored term, not a parsed query.
