@@ -131,13 +131,13 @@ export async function parseFile(
   onWork?.();
   const ms = parseTimeoutMs();
   try {
-    return runWithTimeout(() => {
+    return ownStrings(runWithTimeout(() => {
       const parsed = parseByLanguage(filePath, language, fileId, content, rustWs);
       // Content-token channel is language-agnostic: shaped full-body identifiers
       // with provenance bits, extracted once here for every indexed language.
       parsed.contentTokens = extractContentTokens(content, fileId || filePath);
       return parsed;
-    }, ms);
+    }, ms));
   } catch (err) {
     if (!(err instanceof ParseTimeoutError)) throw err;
     // The stop may have left the wasm runtime itself broken (stale heap views
@@ -148,6 +148,29 @@ export async function parseFile(
     // retried only when the file changes, not on every start.
     return { ...pathOnlyParse(content), timedOut: true };
   }
+}
+
+/**
+ * Give every string in a parse result its own memory. A name taken from the
+ * source (tree-sitter's `node.text` is `input.slice(...)`, and our regex/slice
+ * extractors do the same) is, in V8, a SLICE: a pointer into the whole file's
+ * text, so keeping one 20-character package name keeps the entire file alive.
+ * On JMRI (16k files) that pinned ~107 MB of source text in a full build: live
+ * heap after parsing 269 → 162 MB with this copy, for ~180 ms of a ~38 s parse.
+ * `(' ' + s).slice(1)` flattens into a new string sized to `s`; strings under
+ * 13 chars are never slices in V8, so they are returned as is. Mutates in place
+ * (keeps the result's exact shape, unlike a JSON round-trip, which also drops
+ * undefined fields).
+ */
+function ownStrings<T>(v: T): T {
+  if (typeof v === 'string') return (v.length < 13 ? v : (' ' + v).slice(1)) as T;
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) v[i] = ownStrings(v[i]);
+  } else if (v !== null && typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    for (const k in o) o[k] = ownStrings(o[k]);
+  }
+  return v;
 }
 
 /** Say, in the log and in repair.jsonl (which `status` shows), that a file
