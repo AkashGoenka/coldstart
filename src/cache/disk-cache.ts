@@ -48,7 +48,7 @@ import {
   EMPTY_CORE, EMPTY_BUILD, encodeFile, decodeFile, decodeGraph, decodeSymbolEdges, SYMBOL_EDGE_TYPES,
   type CoreFile, type BuildFile, type CoreEdge, type SymRef, type SlimSymbolEdge, type GraphSeg,
 } from './codec.js';
-import { IndexDbWriter } from './index-db.js';
+import { IndexDbWriter, openIndexDbLazy } from './index-db.js';
 import { CACHE_VERSION, coldstartHome } from '../constants.js';
 import { sketchesJsonl } from '../embedder/sketch.js';
 import {
@@ -528,6 +528,14 @@ export async function loadCachedIndex(
   profile: LoadProfile = 'full',
 ): Promise<CodebaseIndex | null> {
   const dir = getCacheDir(rootDir, baseCacheDir);
+  // find reads index.db lazily (only the rows a page touches); gz stays the fallback until the keeper moves over
+  if (profile === 'find') {
+    const lazy = await openIndexDbLazy(dir, profile);
+    if (lazy) {
+      cacheSource.set(lazy.index, { dir, gen: lazy.gen });
+      return lazy.index;
+    }
+  }
 
   const meta = await readMeta(dir);
   if (!meta || meta.version !== CACHE_VERSION) return null;

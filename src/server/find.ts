@@ -24,6 +24,7 @@ import type { CodebaseIndex, IndexedFile, SymbolNode } from '../types.js';
 import type { FoldedNote } from '../kb/types.js';
 import { deriveRelatedFiles } from '../indexer/content-tokens.js';
 import { nativeRank, takePrestarted, type NativeRanking } from './native-rank.js';
+import { importEdgesFrom } from '../cache/index-db.js';
 import { cacheSource } from '../cache/disk-cache.js';
 import { loadAll, notebookExists } from '../kb/store.js';
 import { NOTES_REL } from '../kb/raw-log.js';
@@ -810,8 +811,7 @@ export async function buildRichPage(index: CodebaseIndex, root: string, rawQuery
     // inventory, alias, flow-step role) keep the preview — they don't
     // describe the file's content.
     if (noteSummarized) return out;
-    const specToTarget = index.edges
-      .filter((e) => e.from === rel)
+    const specToTarget = importEdgesFrom(index, rel)
       .map((e) => ({ spec: e.specifier, target: index.files.get(e.to)?.relativePath ?? e.to }));
     const preview = convergencePreview(file, terms, df, nFiles, specToTarget);
     if (compact) { out.push(...compactPreview(preview)); return out; }

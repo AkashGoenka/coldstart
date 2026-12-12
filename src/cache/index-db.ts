@@ -418,3 +418,206 @@ export async function loadIndexDb(dir: string): Promise<CodebaseIndex | null> {
 export async function indexDbWriter(dir: string, prevGen: number | undefined): Promise<IndexDbWriter | null> {
   return IndexDbWriter.open(dir, prevGen);
 }
+
+// ---------------------------------------------------------------------------
+// Lazy reader (find / gs): an index that reads rows on demand
+// ---------------------------------------------------------------------------
+
+/** The open read transaction behind a lazy index (one save's snapshot), for helpers that query it directly. */
+interface LazyHandle { db: NativeDb; slotOf: Map<string, number>; paths: string[]; closed: boolean }
+const lazyHandles = new WeakMap<CodebaseIndex, LazyHandle>();
+
+const FILE_COLS = 'slot, path, language, line_count, token_estimate, imported_by, transitive, flags, sym, ct';
+
+/**
+ * A read-only CodebaseIndex over `index.db` that equals `loadCachedIndex(…, profile)` for every read the readers do,
+ * without decoding all files: every path is loaded (so has / size / keys are in memory), a file's row is read on its
+ * first `get` and its symbols / contentTokens are parsed on first access; adjacency is read per file, postings on first
+ * use, import edges only when something touches `edges`. Iterating `files` still works (one query for all rows) — just
+ * not lazily. The index holds ONE read transaction until `closeLazyIndex` (or process exit): one save's snapshot.
+ */
+export async function openIndexDbLazy(dir: string, profile: 'find' | 'gs'): Promise<{ index: CodebaseIndex; gen: number } | null> {
+  let db: NativeDb;
+  try { db = openDb(await loadDb(), dir, true); } catch { return null; }
+  try {
+    db.exec('BEGIN');
+    const meta = readMeta(db);
+    if (meta.schema !== SCHEMA_VERSION || meta.version !== CACHE_VERSION) { db.exec('COMMIT'); db.close(); return null; }
+    const rootDir = meta.rootDir as string;
+    const paths: string[] = new Array<string>(meta.slots as number).fill('');
+    const slotOf = new Map<string, number>();
+    for (const [slot, path] of db.query('SELECT slot, path FROM files ORDER BY slot')) {
+      paths[slot as number] = path as string;
+      slotOf.set(path as string, slot as number);
+    }
+    const h: LazyHandle = { db, slotOf, paths, closed: false };
+
+    const makeFile = (r: Val[]): IndexedFile => {
+      const [, path, lang, lines, tokens, imp, trans, flags, sym, ct] = r;
+      const rel = path as string;
+      const core = (): CoreFile => [lang, lines, tokens, imp, trans, flags, JSON.parse(sym as string), 0] as CoreFile;
+      // decodeFile without build data or fingerprint = what the gz 'find'/'gs' profiles decode
+      const f = decodeFile(rel, rootDir, [lang, lines, tokens, imp, trans, flags, [], 0] as CoreFile, undefined, undefined);
+      Object.defineProperty(f, 'symbols', {
+        configurable: true, enumerable: true,
+        get() { const v = decodeFile(rel, rootDir, core(), undefined, undefined).symbols; Object.defineProperty(f, 'symbols', { value: v, writable: true, enumerable: true, configurable: true }); return v; },
+      });
+      if (ct !== null) {
+        Object.defineProperty(f, 'contentTokens', {
+          configurable: true, enumerable: true,
+          get() { const v = JSON.parse(ct as string) as Record<string, number>; Object.defineProperty(f, 'contentTokens', { value: v, writable: true, enumerable: true, configurable: true }); return v; },
+        });
+      }
+      return f;
+    };
+
+    class LazyFiles extends Map<string, IndexedFile> {
+      private cache = new Map<string, IndexedFile>();
+      private all = false;
+      override get(id: string): IndexedFile | undefined {
+        const hit = this.cache.get(id);
+        if (hit) return hit;
+        const slot = slotOf.get(id);
+        if (slot === undefined) return undefined;
+        const row = db.query(`SELECT ${FILE_COLS} FROM files WHERE slot = ?`, [slot])[0];
+        if (!row) return undefined;
+        const f = makeFile(row);
+        this.cache.set(id, f);
+        return f;
+      }
+      override has(id: string): boolean { return slotOf.has(id); }
+      override get size(): number { return slotOf.size; }
+      override keys(): MapIterator<string> { return slotOf.keys(); }
+      private loadAll(): void {
+        if (this.all) return;
+        for (const row of db.query(`SELECT ${FILE_COLS} FROM files ORDER BY slot`)) {
+          const id = row[1] as string;
+          if (!this.cache.has(id)) this.cache.set(id, makeFile(row));
+        }
+        this.all = true;
+      }
+      override *entries(): MapIterator<[string, IndexedFile]> { this.loadAll(); for (const id of slotOf.keys()) yield [id, this.cache.get(id)!]; }
+      override *values(): MapIterator<IndexedFile> { for (const [, f] of this.entries()) yield f; }
+      override [Symbol.iterator](): MapIterator<[string, IndexedFile]> { return this.entries(); }
+      override forEach(cb: (v: IndexedFile, k: string, m: Map<string, IndexedFile>) => void): void { for (const [k, v] of this.entries()) cb(v, k, this); }
+      override set(): this { throw new Error('index.db lazy index is read-only'); }
+      override delete(): boolean { throw new Error('index.db lazy index is read-only'); }
+    }
+
+    // out/in adjacency, one row per file; an empty list reads as absent, like the gz decode
+    const adjRow = new Map<number, [string[] | undefined, string[] | undefined]>();
+    const adjOf = (slot: number): [string[] | undefined, string[] | undefined] => {
+      let a = adjRow.get(slot);
+      if (!a) {
+        const r = db.query('SELECT out, inn FROM adj WHERE slot = ?', [slot])[0];
+        const dec = (j: Val): string[] | undefined => {
+          const l = JSON.parse(j as string) as number[];
+          return l.length ? l.map((t) => paths[t]) : undefined;
+        };
+        a = r ? [dec(r[0]), dec(r[1])] : [undefined, undefined];
+        adjRow.set(slot, a);
+      }
+      return a;
+    };
+    class LazyAdj extends Map<string, string[]> {
+      private full: Map<string, string[]> | null = null;
+      constructor(private side: 0 | 1) { super(); }
+      override get(id: string): string[] | undefined {
+        if (this.full) return this.full.get(id);
+        const slot = slotOf.get(id);
+        return slot === undefined ? undefined : adjOf(slot)[this.side];
+      }
+      override has(id: string): boolean { return this.get(id) !== undefined; }
+      private loadAll(): Map<string, string[]> {
+        if (!this.full) {
+          const m = new Map<string, string[]>();
+          for (const [slot] of db.query('SELECT slot FROM adj ORDER BY slot')) {
+            const l = adjOf(slot as number)[this.side];
+            if (l) m.set(paths[slot as number], l);
+          }
+          this.full = m;
+        }
+        return this.full;
+      }
+      override get size(): number { return this.loadAll().size; }
+      override keys(): MapIterator<string> { return this.loadAll().keys(); }
+      override values(): MapIterator<string[]> { return this.loadAll().values(); }
+      override entries(): MapIterator<[string, string[]]> { return this.loadAll().entries(); }
+      override [Symbol.iterator](): MapIterator<[string, string[]]> { return this.loadAll().entries(); }
+      override forEach(cb: (v: string[], k: string, m: Map<string, string[]>) => void): void { this.loadAll().forEach((v, k) => cb(v, k, this)); }
+      override set(): this { throw new Error('index.db lazy index is read-only'); }
+      override delete(): boolean { throw new Error('index.db lazy index is read-only'); }
+    }
+
+    // postings: one JSON value today, parsed on first use
+    class LazyPostings extends Map<string, string[]> {
+      private loaded: Map<string, string[]> | null = null;
+      private m(): Map<string, string[]> {
+        if (!this.loaded) {
+          const raw = JSON.parse((db.query("SELECT data FROM blobs WHERE name = 'postings'")[0]?.[0] as string) ?? '{}') as Record<string, number[]>;
+          this.loaded = new Map(Object.entries(raw).map(([t, refs]) => [t, refs.map((r) => paths[r])]));
+        }
+        return this.loaded;
+      }
+      override get(k: string): string[] | undefined { return this.m().get(k); }
+      override has(k: string): boolean { return this.m().has(k); }
+      override get size(): number { return this.m().size; }
+      override keys(): MapIterator<string> { return this.m().keys(); }
+      override values(): MapIterator<string[]> { return this.m().values(); }
+      override entries(): MapIterator<[string, string[]]> { return this.m().entries(); }
+      override [Symbol.iterator](): MapIterator<[string, string[]]> { return this.m().entries(); }
+      override forEach(cb: (v: string[], k: string, m: Map<string, string[]>) => void): void { this.m().forEach((v, k) => cb(v, k, this)); }
+      override set(): this { throw new Error('index.db lazy index is read-only'); }
+      override delete(): boolean { throw new Error('index.db lazy index is read-only'); }
+    }
+
+    const files = new LazyFiles();
+    const index = {
+      rootDir,
+      indexedAt: meta.timestamp as number,
+      gitHead: (meta.gitHead ?? undefined) as unknown as string,
+      files,
+      outEdges: new LazyAdj(0),
+      inEdges: new LazyAdj(1),
+      contentTokenPostings: new LazyPostings(),
+      profile,
+    } as unknown as CodebaseIndex;
+    let edges: CodebaseIndex['edges'] | null = null;
+    Object.defineProperty(index, 'edges', {
+      enumerable: true,
+      get: () => edges ??= (db.query('SELECT from_slot, to_slot, type, specifier FROM edges ORDER BY run, pos') as unknown as CoreEdge[])
+        .map(([f, t, type, specifier]) => ({ from: paths[f], to: paths[t], type, specifier })),
+    });
+    let symbolEdges: CodebaseIndex['symbolEdges'] | null = profile === 'find' ? [] : null;
+    Object.defineProperty(index, 'symbolEdges', {
+      enumerable: true,
+      get: () => symbolEdges ??= decodeSymbolEdges(paths, files, db.query('SELECT from_slot, from_si, from_raw, to_slot, to_si, to_raw, type, line FROM call_edges ORDER BY run, pos')
+        .map(([fs, fsi, fr, ts, tsi, tr, ty, line]): SlimSymbolEdge => [joinRef(fs, fsi, fr), joinRef(ts, tsi, tr), ty as number, line as number])),
+    });
+    lazyHandles.set(index, h);
+    return { index, gen: meta.gen as number };
+  } catch {
+    try { db.close(); } catch { /* ignore */ }
+    return null;
+  }
+}
+
+/** The import edges FROM one file, in index order — `index.edges.filter((e) => e.from === rel)` without loading every edge
+ *  of a lazy index. */
+export function importEdgesFrom(index: CodebaseIndex, rel: string): CodebaseIndex['edges'] {
+  const h = lazyHandles.get(index);
+  if (!h || h.closed) return index.edges.filter((e) => e.from === rel);
+  const slot = h.slotOf.get(rel);
+  if (slot === undefined) return [];
+  return h.db.query('SELECT to_slot, type, specifier FROM edges WHERE from_slot = ? ORDER BY run, pos', [slot])
+    .map(([t, type, specifier]) => ({ from: rel, to: h.paths[t as number], type: type as CodebaseIndex['edges'][number]['type'], specifier: specifier as string }));
+}
+
+/** End a lazy index's read transaction (a long-lived reader must, so the keeper's checkpoints are not starved). */
+export function closeLazyIndex(index: CodebaseIndex): void {
+  const h = lazyHandles.get(index);
+  if (!h || h.closed) return;
+  h.closed = true;
+  try { h.db.exec('COMMIT'); } catch { /* ignore */ }
+  try { h.db.close(); } catch { /* ignore */ }
+}
