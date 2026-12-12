@@ -20,6 +20,7 @@
  * changed. A save is one transaction, so a reader sees the previous save or this one, never a mix.
  */
 import { createHash } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { CACHE_VERSION } from '../constants.js';
 import type { CodebaseIndex, IndexedFile, SymbolEdge } from '../types.js';
@@ -415,6 +416,29 @@ export async function loadIndexDb(dir: string): Promise<CodebaseIndex | null> {
   }
 }
 
+/**
+ * Stamp a new git head (and timestamp) into index.db's meta without a save — updateCachedGitHead's db half, run
+ * before it rewrites meta.json (as a save commits the db first). Only when the db holds generation `gen` (the one
+ * meta.json names): a db out of sync gets rewritten by the next save anyway. Never throws.
+ */
+export async function stampIndexDbHead(dir: string, gen: number | undefined, gitHead: string, timestamp: number): Promise<void> {
+  let db: NativeDb | null = null;
+  try {
+    db = openDb(await loadDb(), dir, false);
+    db.exec('BEGIN IMMEDIATE');
+    const meta = readMeta(db);
+    if (meta.schema === SCHEMA_VERSION && meta.version === CACHE_VERSION && gen !== undefined && meta.gen === gen) {
+      db.runMany('INSERT OR REPLACE INTO meta VALUES (?,?)', [['gitHead', JSON.stringify(gitHead)], ['timestamp', JSON.stringify(timestamp)]]);
+    }
+    db.exec('COMMIT');
+  } catch (e) {
+    logFail(e);
+    try { db?.exec('ROLLBACK'); } catch { /* not in a transaction */ }
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
 export async function indexDbWriter(dir: string, prevGen: number | undefined): Promise<IndexDbWriter | null> {
   return IndexDbWriter.open(dir, prevGen);
 }
@@ -429,6 +453,8 @@ interface LazyHandle {
   files: Map<string, IndexedFile>; prefetch(ids: string[]): void; warm(): void;
   /** No indexed path contains '#', so every symbol id `path#name` names its file unambiguously (computed on first use). */
   hashFree?: boolean;
+  /** `PRAGMA data_version` when this snapshot's transaction began, and the db file's inode (see resumeLazyIndex). */
+  version: number; ino: number; dbPath: string; paused: boolean;
 }
 const lazyHandles = new WeakMap<CodebaseIndex, LazyHandle>();
 
@@ -587,7 +613,11 @@ export async function openIndexDbLazy(dir: string, profile: 'find' | 'gs'): Prom
 
     const files = new LazyFiles();
     const postings = new LazyPostings();
-    const h: LazyHandle = { db, slotOf, paths, closed: false, files, prefetch: (ids) => files.prefetch(ids), warm: () => { postings.has(''); } };
+    const dbPath = join(dir, INDEX_DB);
+    const h: LazyHandle = {
+      db, slotOf, paths, closed: false, files, prefetch: (ids) => files.prefetch(ids), warm: () => { postings.has(''); },
+      version: db.query('PRAGMA data_version')[0][0] as number, ino: inoOf(dbPath), dbPath, paused: false,
+    };
     const index = {
       rootDir,
       indexedAt: meta.timestamp as number,
@@ -704,11 +734,50 @@ export function warmLazyIndex(index: CodebaseIndex): void {
   if (h && !h.closed) h.warm();
 }
 
+function inoOf(path: string): number {
+  try { return statSync(path).ino; } catch { return -1; }
+}
+
+/**
+ * End a lazy index's read transaction but keep the index (its row caches) and connection, for a long-lived reader
+ * between calls: an open read transaction would starve the keeper's checkpoints. Only `resumeLazyIndex` may make it
+ * usable again — read without a transaction, it could mix two saves.
+ */
+export function pauseLazyIndex(index: CodebaseIndex): void {
+  const h = lazyHandles.get(index);
+  if (!h || h.closed || h.paused) return;
+  h.paused = true;
+  try { h.db.exec('COMMIT'); } catch { /* ignore */ }
+}
+
+/**
+ * Begin a new read transaction for a paused lazy index. True only when it is the SAME snapshot as before, so every
+ * row already cached is still exact: no other connection committed since its transaction began (`PRAGMA data_version`
+ * changes on any commit by another connection, the keeper's saves and head stamps included) and index.db is still the
+ * same file (a deleted and rewritten cache would leave this connection reading the unlinked one). False → the caller
+ * closes it and opens a fresh one.
+ */
+export function resumeLazyIndex(index: CodebaseIndex): boolean {
+  const h = lazyHandles.get(index);
+  if (!h || h.closed) return false;
+  if (!h.paused) return true;
+  try {
+    h.db.exec('BEGIN');
+    h.db.query("SELECT v FROM meta WHERE k = 'gen'"); // a read: the snapshot starts here
+    const same = h.db.query('PRAGMA data_version')[0][0] === h.version && inoOf(h.dbPath) === h.ino;
+    if (!same) { h.db.exec('COMMIT'); return false; }
+    h.paused = false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** End a lazy index's read transaction (a long-lived reader must, so the keeper's checkpoints are not starved). */
 export function closeLazyIndex(index: CodebaseIndex): void {
   const h = lazyHandles.get(index);
   if (!h || h.closed) return;
   h.closed = true;
-  try { h.db.exec('COMMIT'); } catch { /* ignore */ }
+  if (!h.paused) try { h.db.exec('COMMIT'); } catch { /* ignore */ }
   try { h.db.close(); } catch { /* ignore */ }
 }

@@ -31,6 +31,8 @@ export interface IndexContext {
   index: CodebaseIndex;
   /** True while a full rebuild is running. Tool calls served from previous snapshot. */
   isRebuilding: boolean;
+  /** Call when the tool call is done with `index` (a per-call lazy index.db snapshot ends its read transaction). */
+  release?: () => void;
 }
 
 /**

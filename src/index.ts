@@ -45,10 +45,11 @@ import { updateKeeperState, appendRepairLog } from './keeper-state.js';
 import { markInflight, clearInflight, readStaleInflight, describeInflight } from './inflight.js';
 import { patchThreshold } from './constants.js';
 import {
-  loadCachedIndex, loadCachedIndexPaged, saveCachedIndex, getCacheDir, updateCachedGitHead, ensureSketches,
+  loadCachedIndex, loadCachedIndexPaged, saveCachedIndex, getCacheDir, updateCachedGitHead, ensureSketches, openLazyIndex,
   spillChunk, pageOverSpill, spillChunkSize,
 } from './cache/disk-cache.js';
 import { toLight } from './cache/light.js';
+import { closeLazyIndex, pauseLazyIndex, resumeLazyIndex } from './cache/index-db.js';
 import { resetParsers } from './indexer/extractors/parser-factory.js';
 import { mkdir, rm, readdir } from 'node:fs/promises';
 import { notifySketchesSaved } from './embedder/notify.js';
@@ -877,12 +878,15 @@ async function runKeeper(
 }
 
 // ---------------------------------------------------------------------------
-// A disk-cache reader for the long-lived MCP server: loads the keeper-maintained
-// index and reloads it when the cache file's mtime advances (the keeper rewrites
-// it ~5s after edits settle). This is how the MCP server stays live WITHOUT its
-// own watcher — the keeper is the single freshness authority.
+// A disk-cache reader for the long-lived MCP server. Each tool call opens its
+// own lazy snapshot of index.db (rows read on demand) and releases it when the
+// call is done, so the server holds a connection, not the index (~415 MB on
+// JMRI as a resident gz decode), and every call sees the keeper's latest save.
+// No index.db yet (a keeper of an older build) → the resident gz index, reloaded
+// when the cache file's mtime advances. Either way the server has no watcher of
+// its own — the keeper is the single freshness authority.
 // ---------------------------------------------------------------------------
-function makeCacheReader(
+export function makeCacheReader(
   finalRoot: string,
   cacheDir: string | undefined,
   quiet: boolean,
@@ -893,7 +897,35 @@ function makeCacheReader(
   const currentMtime = (): number => {
     try { return statSync(metaPath).mtimeMs; } catch { return 0; }
   };
+  // One lazy index shared by the calls in flight; between calls it is paused (no read transaction) and kept while
+  // nothing was committed since (resumeLazyIndex), so its row caches carry over — a fresh one per call made every
+  // call re-read paths + postings and left V8 a heap that settled at ~870 MB on JMRI (vs ~400 resident gz).
+  let live: CodebaseIndex | null = null;
+  let users = 0;
+  let opening: Promise<CodebaseIndex | null> | null = null;
+  const acquireLazy = async (): Promise<CodebaseIndex | null> => {
+    if (users === 0 && !opening) {
+      opening = (async () => {
+        if (live && !resumeLazyIndex(live)) { closeLazyIndex(live); live = null; }
+        live ??= await openLazyIndex(finalRoot, cacheDir, 'gs');
+        return live;
+      })();
+    }
+    const ix = opening ? await opening : live;
+    opening = null;
+    if (ix) users++;
+    return ix;
+  };
   return async () => {
+    const lazy = await acquireLazy();
+    if (lazy) {
+      cached = null; // a resident gz index from before the first index.db save is no longer needed
+      let done = false;
+      return {
+        index: lazy, isRebuilding: false,
+        release: () => { if (done) return; done = true; if (--users === 0) pauseLazyIndex(lazy); },
+      };
+    }
     const m = currentMtime();
     if (!cached || (m > 0 && m > lastMtimeMs)) {
       // 'gs' profile: everything the MCP tools (find/gs/kb_search) read, without

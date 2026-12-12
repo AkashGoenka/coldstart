@@ -38,6 +38,7 @@
  * the keeper's live watcher. Time never invalidates a correct index.
  */
 import { readFile, writeFile, mkdir, readdir, rm, rename, access } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { join, resolve, basename, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 
@@ -48,7 +49,7 @@ import {
   EMPTY_CORE, EMPTY_BUILD, encodeFile, decodeFile, decodeGraph, decodeSymbolEdges, SYMBOL_EDGE_TYPES,
   type CoreFile, type BuildFile, type CoreEdge, type SymRef, type SlimSymbolEdge, type GraphSeg,
 } from './codec.js';
-import { IndexDbWriter, openIndexDbLazy } from './index-db.js';
+import { IndexDbWriter, openIndexDbLazy, stampIndexDbHead, INDEX_DB } from './index-db.js';
 import { CACHE_VERSION, coldstartHome } from '../constants.js';
 import { sketchesJsonl } from '../embedder/sketch.js';
 import {
@@ -166,6 +167,8 @@ export async function updateCachedGitHead(
   const meta = JSON.parse(await readFile(join(dir, 'meta.json'), 'utf-8')) as Record<string, unknown>;
   meta.gitHead = gitHead;
   meta.timestamp = Date.now();
+  // index.db first (readers of it would otherwise keep the old head), then meta.json — the save's order
+  if (existsSync(join(dir, INDEX_DB))) await stampIndexDbHead(dir, meta.gen as number | undefined, gitHead, meta.timestamp as number);
   await writeMetaAtomic(dir, meta);
 }
 
@@ -522,6 +525,18 @@ async function readFingerprints(path: string, h: string): Promise<Array<[number,
 }
 
 
+/**
+ * A lazy read-only index over index.db (one save's snapshot; rows read on demand), or null when there is no db of this
+ * format. It holds a read transaction until `closeLazyIndex`: a long-lived reader opens one per call and closes it.
+ */
+export async function openLazyIndex(rootDir: string, baseCacheDir: string | undefined, profile: 'find' | 'gs'): Promise<CodebaseIndex | null> {
+  const dir = getCacheDir(rootDir, baseCacheDir);
+  const lazy = await openIndexDbLazy(dir, profile);
+  if (!lazy) return null;
+  cacheSource.set(lazy.index, { dir, gen: lazy.gen });
+  return lazy.index;
+}
+
 export async function loadCachedIndex(
   rootDir: string,
   baseCacheDir?: string,
@@ -533,11 +548,8 @@ export async function loadCachedIndex(
   const dir = getCacheDir(rootDir, baseCacheDir);
   // find/gs read index.db lazily (only the rows a page touches); gz stays the fallback until the keeper moves over
   if (lazy && (profile === 'find' || profile === 'gs')) {
-    const lazy = await openIndexDbLazy(dir, profile);
-    if (lazy) {
-      cacheSource.set(lazy.index, { dir, gen: lazy.gen });
-      return lazy.index;
-    }
+    const ix = await openLazyIndex(rootDir, baseCacheDir, profile);
+    if (ix) return ix;
   }
 
   const meta = await readMeta(dir);
