@@ -23,7 +23,7 @@
 import '../hooks/regex-engine.mjs';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { statSync } from 'node:fs';
+import { statSync, rmSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { walkDirectory } from './indexer/walker.js';
 import { parseFile, buildFileId, reportParseTimeout } from './indexer/parser.js';
@@ -50,7 +50,7 @@ import {
 } from './cache/disk-cache.js';
 import { toLight } from './cache/light.js';
 import { resetParsers } from './indexer/extractors/parser-factory.js';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, rm, readdir } from 'node:fs/promises';
 import { notifySketchesSaved } from './embedder/notify.js';
 import { startMCPServer } from './server/mcp.js';
 import { IndexManager } from './index-manager.js';
@@ -59,7 +59,7 @@ import { readLock, writeLock, deleteLock, isDaemonAlive, getCurrentVersion, watc
 import { ensureKeeper, waitForKeeperCache } from './keeper.js';
 import { attachDaemonLogger } from './daemon-log.js';
 import { migrateLegacyMcpConfig } from './migrate.js';
-import type { CodebaseIndex, IndexedFile, SymbolEdge } from './types.js';
+import type { CodebaseIndex, Edge, IndexedFile, SymbolEdge } from './types.js';
 
 // ---------------------------------------------------------------------------
 // Argument parsing
@@ -219,66 +219,16 @@ export async function buildIndex(
     }
   }
 
-  markInflight(rootDir, 'resolve');
-  log(quiet, '[coldstart] Resolving imports...');
-  const { edges, unresolved } = await resolveImports(indexedFiles, rootDir);
-  log(quiet, `[coldstart] Resolved ${edges.length} edges (${unresolved.length} unresolved)`);
-
-  const fullFileIdSet = new Set(indexedFiles.map(f => f.id));
-  await addRailsSyntheticEdges(indexedFiles, edges, fullFileIdSet, rootDir);
-  await addLaravelSyntheticEdges(indexedFiles, edges, fullFileIdSet, rootDir);
-  await addCSharpSyntheticEdges(indexedFiles, edges, fullFileIdSet, rootDir);
-  await addDjangoSyntheticEdges(indexedFiles, edges, fullFileIdSet, rootDir);
-  if (!quiet) {
-    const langById = new Map(indexedFiles.map(f => [f.id, f.language]));
-    const stats: Record<string, { r: number; u: number }> = {};
-    for (const e of edges)  { const l = langById.get(e.from)!; (stats[l] ??= { r: 0, u: 0 }).r++; }
-    for (const u of unresolved) { const l = langById.get(u.from)!; (stats[l] ??= { r: 0, u: 0 }).u++; }
-    const breakdown = Object.entries(stats)
-      .sort((a, b) => (b[1].r + b[1].u) - (a[1].r + a[1].u))
-      .map(([l, s]) => `${l}(${s.r}/${s.r + s.u})`)
-      .join(', ');
-    if (breakdown) process.stderr.write(`[coldstart] Resolution by language: ${breakdown}\n`);
-  }
-
-  markInflight(rootDir, 'graph');
-  log(quiet, '[coldstart] Building graph...');
-  const nodeIds = indexedFiles.map(f => f.id);
-  const { outEdges, inEdges } = buildGraph(nodeIds, edges);
-
-  for (const file of indexedFiles) {
-    file.importedByCount = inEdges.get(file.id)?.length ?? 0;
-  }
+  const { edges, outEdges, inEdges } = await linkFiles(indexedFiles, indexedFiles, rootDir, quiet);
 
   const filesMap = new Map<string, IndexedFile>(indexedFiles.map(f => [f.id, f]));
-  const allSymbolEdgesBuilt = buildSymbolEdges(indexedFiles, outEdges, filesMap, inEdges);
-  for (const e of allSymbolEdgesBuilt) allSymbolEdges.push(e);
-
-  for (const file of indexedFiles) {
-    if (file.language === 'typescript' || file.language === 'javascript') {
-      file.isBarrel = (
-        (file.reexportRatio ?? 0) > 0.5 &&
-        file.importedByCount > 1 &&
-        file.exports.length > 0
-      );
-    }
-    file.transitiveImportedByCount = file.importedByCount;
-  }
-
+  for (const e of buildSymbolEdges(indexedFiles, outEdges, filesMap, inEdges)) allSymbolEdges.push(e);
   const contentTokenPostings = buildContentTokenPostings(indexedFiles);
 
   const gitHead = await getGitHead(rootDir);
   const elapsed = ((Date.now() - start) / 1000).toFixed(1);
   log(quiet, `[coldstart] Indexed ${indexedFiles.length} files in ${elapsed}s`);
   log(quiet, `[coldstart] Languages: ${Object.entries(langCount).map(([l, c]) => `${l}(${c})`).join(', ')}`);
-
-  for (const file of indexedFiles) {
-    if (!file.isBarrel) continue;
-    for (const childId of outEdges.get(file.id) ?? []) {
-      const child = filesMap.get(childId);
-      if (child) child.transitiveImportedByCount += file.importedByCount;
-    }
-  }
 
   // The build finished, so nothing is in flight. A record left behind after
   // this point can only mean the process died mid-work — which is exactly how
@@ -299,6 +249,61 @@ export async function buildIndex(
 }
 
 /**
+ * The link step both full builds share (buildIndex in memory, streamBuildAndSave on light files): resolve imports,
+ * add the framework-convention edges, build the graph, then importer counts, barrels and transitive counts. It
+ * reads only light fields plus each file's own imports, which it takes from `resolveInput` (the same files, or
+ * views of them that carry their imports) — so the streamed build can run it without paging anything in.
+ * Symbol edges and content postings are NOT here: they need heavy data, and nothing in this step reads them.
+ */
+async function linkFiles(
+  files: IndexedFile[], resolveInput: IndexedFile[], rootDir: string, quiet: boolean,
+): Promise<{ edges: Edge[]; outEdges: Map<string, string[]>; inEdges: Map<string, string[]> }> {
+  markInflight(rootDir, 'resolve');
+  log(quiet, '[coldstart] Resolving imports...');
+  const { edges, unresolved } = await resolveImports(resolveInput, rootDir);
+  log(quiet, `[coldstart] Resolved ${edges.length} edges (${unresolved.length} unresolved)`);
+
+  const fileIdSet = new Set(files.map(f => f.id));
+  await addRailsSyntheticEdges(files, edges, fileIdSet, rootDir);
+  await addLaravelSyntheticEdges(files, edges, fileIdSet, rootDir);
+  await addCSharpSyntheticEdges(files, edges, fileIdSet, rootDir);
+  await addDjangoSyntheticEdges(files, edges, fileIdSet, rootDir);
+  if (!quiet) {
+    const langById = new Map(files.map(f => [f.id, f.language]));
+    const stats: Record<string, { r: number; u: number }> = {};
+    for (const e of edges)  { const l = langById.get(e.from)!; (stats[l] ??= { r: 0, u: 0 }).r++; }
+    for (const u of unresolved) { const l = langById.get(u.from)!; (stats[l] ??= { r: 0, u: 0 }).u++; }
+    const breakdown = Object.entries(stats)
+      .sort((a, b) => (b[1].r + b[1].u) - (a[1].r + a[1].u))
+      .map(([l, s]) => `${l}(${s.r}/${s.r + s.u})`)
+      .join(', ');
+    if (breakdown) process.stderr.write(`[coldstart] Resolution by language: ${breakdown}\n`);
+  }
+
+  markInflight(rootDir, 'graph');
+  log(quiet, '[coldstart] Building graph...');
+  const { outEdges, inEdges } = buildGraph(files.map(f => f.id), edges);
+  const byId = new Map(files.map(f => [f.id, f]));
+  for (const file of files) {
+    file.importedByCount = inEdges.get(file.id)?.length ?? 0;
+  }
+  for (const file of files) {
+    if (file.language === 'typescript' || file.language === 'javascript') {
+      file.isBarrel = (file.reexportRatio ?? 0) > 0.5 && file.importedByCount > 1 && file.exports.length > 0;
+    }
+    file.transitiveImportedByCount = file.importedByCount;
+  }
+  for (const file of files) {
+    if (!file.isBarrel) continue;
+    for (const childId of outEdges.get(file.id) ?? []) {
+      const child = byId.get(childId);
+      if (child) child.transitiveImportedByCount += file.importedByCount;
+    }
+  }
+  return { edges, outEdges, inEdges };
+}
+
+/**
  * The keeper's full build (`--build-once`), streamed so the whole index's heavy data is never in memory at once.
  * Same output as buildIndex + saveCachedIndex, in three passes:
  *  1. parse in walk order; every 512 files, spill the chunk's heavy data (full symbols + calls, imports, content
@@ -312,9 +317,18 @@ export async function streamBuildAndSave(
   rootDir: string, excludes: string[], includes: string[], quiet: boolean, baseCacheDir: string | undefined,
 ): Promise<void> {
   const start = Date.now();
-  const spillDir = join(getCacheDir(rootDir, baseCacheDir), `spill-${process.pid}`);
+  const cacheDir = getCacheDir(rootDir, baseCacheDir);
+  const spillDir = join(cacheDir, `spill-${process.pid}`);
+  await removeDeadSpills(cacheDir);
   await rm(spillDir, { recursive: true, force: true });
   await mkdir(spillDir, { recursive: true });
+  // The keeper stops a build child with SIGTERM (it exits, or the lockfile goes). Node's default SIGTERM exit skips
+  // `finally`, which left spill-<pid>/ (a gzipped copy of the index's heavy data) in the cache dir for good.
+  const onTerm = (): void => {
+    try { rmSync(spillDir, { recursive: true, force: true }); } catch { /* removeDeadSpills catches it next time */ }
+    process.exit(143);
+  };
+  process.once('SIGTERM', onTerm);
   try {
     markInflight(rootDir, 'walk');
     log(quiet, '[coldstart] Walking filesystem...');
@@ -387,54 +401,15 @@ export async function streamBuildAndSave(
     resetParsers();
 
     // --- pass 2: link, light data only ---------------------------------------
-    markInflight(rootDir, 'resolve');
-    log(quiet, '[coldstart] Resolving imports...');
     const indexedFiles = [...files.values()];
-    // Resolution reads a file's own imports plus light lookups; imports are the one heavy field it needs.
-    const resolveView = indexedFiles.map((f) => ({
-      id: f.id, path: f.path, relativePath: f.relativePath, language: f.language, packageName: f.packageName,
-      submoduleImportCandidates: f.submoduleImportCandidates, imports: importsById.get(f.id)!,
-    })) as unknown as IndexedFile[];
-    const { edges, unresolved } = await resolveImports(resolveView, rootDir);
+    // Resolution reads each file's own imports, the one heavy field it needs. Each view is the light file with its
+    // imports on top (the light file is its prototype), so any OTHER heavy read still throws instead of quietly
+    // reading undefined.
+    const resolveView = indexedFiles.map((f) => Object.create(f, {
+      imports: { value: importsById.get(f.id)!, enumerable: true },
+    }) as IndexedFile);
+    const { edges, outEdges, inEdges } = await linkFiles(indexedFiles, resolveView, rootDir, quiet);
     importsById.clear();
-    log(quiet, `[coldstart] Resolved ${edges.length} edges (${unresolved.length} unresolved)`);
-
-    const fullFileIdSet = new Set(indexedFiles.map(f => f.id));
-    await addRailsSyntheticEdges(indexedFiles, edges, fullFileIdSet, rootDir);
-    await addLaravelSyntheticEdges(indexedFiles, edges, fullFileIdSet, rootDir);
-    await addCSharpSyntheticEdges(indexedFiles, edges, fullFileIdSet, rootDir);
-    await addDjangoSyntheticEdges(indexedFiles, edges, fullFileIdSet, rootDir);
-    if (!quiet) {
-      const langById = new Map(indexedFiles.map(f => [f.id, f.language]));
-      const stats: Record<string, { r: number; u: number }> = {};
-      for (const e of edges)  { const l = langById.get(e.from)!; (stats[l] ??= { r: 0, u: 0 }).r++; }
-      for (const u of unresolved) { const l = langById.get(u.from)!; (stats[l] ??= { r: 0, u: 0 }).u++; }
-      const breakdown = Object.entries(stats)
-        .sort((a, b) => (b[1].r + b[1].u) - (a[1].r + a[1].u))
-        .map(([l, s]) => `${l}(${s.r}/${s.r + s.u})`)
-        .join(', ');
-      if (breakdown) process.stderr.write(`[coldstart] Resolution by language: ${breakdown}\n`);
-    }
-
-    markInflight(rootDir, 'graph');
-    log(quiet, '[coldstart] Building graph...');
-    const { outEdges, inEdges } = buildGraph(indexedFiles.map(f => f.id), edges);
-    for (const file of indexedFiles) {
-      file.importedByCount = inEdges.get(file.id)?.length ?? 0;
-    }
-    for (const file of indexedFiles) {
-      if (file.language === 'typescript' || file.language === 'javascript') {
-        file.isBarrel = (file.reexportRatio ?? 0) > 0.5 && file.importedByCount > 1 && file.exports.length > 0;
-      }
-      file.transitiveImportedByCount = file.importedByCount;
-    }
-    for (const file of indexedFiles) {
-      if (!file.isBarrel) continue;
-      for (const childId of outEdges.get(file.id) ?? []) {
-        const child = files.get(childId);
-        if (child) child.transitiveImportedByCount += file.importedByCount;
-      }
-    }
 
     const index: CodebaseIndex = {
       rootDir, files, edges, symbolEdges: [], outEdges, inEdges,
@@ -458,8 +433,23 @@ export async function streamBuildAndSave(
     });
     log(quiet, `[coldstart] Indexed and saved ${indexedFiles.length} files in ${((Date.now() - start) / 1000).toFixed(1)}s`);
   } finally {
+    process.off('SIGTERM', onTerm);
     clearInflight(rootDir, baseCacheDir);
     await rm(spillDir, { recursive: true, force: true });
+  }
+}
+
+/** Remove spill dirs left by build children that died without cleaning up (SIGKILL, crash, power loss). A dir whose
+ *  pid is still alive is left alone: it may be another child's build in progress. */
+async function removeDeadSpills(cacheDir: string): Promise<void> {
+  let entries: string[];
+  try { entries = await readdir(cacheDir); } catch { return; }
+  for (const e of entries) {
+    const m = /^spill-(\d+)$/.exec(e);
+    if (!m || Number(m[1]) === process.pid) continue;
+    let alive = true;
+    try { process.kill(Number(m[1]), 0); } catch (err) { alive = (err as NodeJS.ErrnoException).code === 'EPERM'; }
+    if (!alive) await rm(join(cacheDir, e), { recursive: true, force: true });
   }
 }
 

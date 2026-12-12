@@ -42,9 +42,9 @@ export interface IndexContext {
  *   - batch.size > 30         → full rebuild in background, serve stale index until complete
  *   - patch throws            → fallback to full rebuild
  *
- * Changes that arrive WHILE a rebuild is running are collected into a pending set.
- * After the rebuild completes, the pending set is processed as a new batch so no
- * changes are silently dropped.
+ * Patches, rebuilds and saves run one at a time (`exclusive`), so a batch that arrives WHILE a rebuild is
+ * running waits in that queue and is patched after it; nothing is dropped. (A file the rebuild already saw
+ * re-parses to the same hash and is skipped.)
  *
  * Tool calls always read `getContext().index` which is the last stable snapshot.
  * Index swaps are atomic (single JS assignment).
@@ -56,12 +56,6 @@ export class IndexManager {
   private stopCacheWatcherFn: (() => void) | null = null;
   private stopHeadWatcherFn: (() => void) | null = null;
   private pendingCacheSave: ReturnType<typeof setTimeout> | null = null;
-
-  /**
-   * Paths that changed while a rebuild was in progress.
-   * Processed as a follow-up batch once the rebuild completes.
-   */
-  private pendingDuringRebuild = new Set<string>();
 
   constructor(
     initialIndex: CodebaseIndex,
@@ -320,14 +314,6 @@ export class IndexManager {
 
   private async handleBatchLocked(batch: Set<string>): Promise<void> {
 
-    if (this.rebuilding) {
-      // Collect changes that arrive mid-rebuild. They are processed as a
-      // follow-up batch once the rebuild completes (see triggerRebuild finally).
-      for (const p of batch) this.pendingDuringRebuild.add(p);
-      this.log(`[coldstart] Rebuild in progress — queued ${batch.size} change(s) for post-rebuild patch`);
-      return;
-    }
-
     const threshold = patchThreshold(this.activeIndex.files.size);
     if (batch.size <= threshold) {
       this.log(`[coldstart] ${batch.size} file(s) changed — patching incrementally`);
@@ -465,15 +451,6 @@ export class IndexManager {
       this.scheduleRebuildRetry();
     } finally {
       this.rebuilding = false;
-
-      // Process any changes that arrived while the rebuild was running.
-      // These may not be reflected in the freshly built snapshot.
-      if (this.pendingDuringRebuild.size > 0) {
-        const pending = new Set(this.pendingDuringRebuild);
-        this.pendingDuringRebuild.clear();
-        this.log(`[coldstart] Processing ${pending.size} change(s) that arrived during rebuild`);
-        void this.handleBatch(pending);
-      }
     }
   }
 
