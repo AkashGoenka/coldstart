@@ -13,7 +13,6 @@ mod db;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -39,26 +38,6 @@ type R<T> = std::result::Result<T, String>;
 fn ms(t: Instant) -> f64 { t.elapsed().as_secs_f64() * 1000.0 }
 
 // ---------------------------------------------------------------- cache load
-fn gunzip_file(p: &Path) -> R<Vec<u8>> {
-    let raw = std::fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
-    let mut d = flate2::read::MultiGzDecoder::new(&raw[..]);
-    let mut out = Vec::with_capacity(raw.len() * 6);
-    d.read_to_end(&mut out).map_err(|e| format!("gunzip {}: {e}", p.display()))?;
-    Ok(out)
-}
-
-#[derive(Deserialize)]
-struct SegEntry { file: String }
-
-/// meta.json: `chunk` = files per core segment, `segments` = manifest (logical name → file), see src/cache/disk-cache.ts.
-#[derive(Deserialize)]
-struct Meta { version: Option<String>, r#gen: Option<u32>, chunk: Option<usize>, segments: Option<HashMap<String, SegEntry>> }
-
-#[derive(Deserialize)]
-struct Table { paths: Vec<String> }
-
-/// core file tuple: [lang, lines, tokens, impBy, transImpBy, flags, symbols, contentTokens] — only symbol names are kept.
-struct CoreNames(Vec<String>);
 struct SymName(String);
 struct Syms(Vec<String>);
 impl<'de> Deserialize<'de> for SymName {
@@ -91,23 +70,6 @@ impl<'de> Deserialize<'de> for Syms {
         d.deserialize_seq(V)
     }
 }
-impl<'de> Deserialize<'de> for CoreNames {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = CoreNames;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("core file tuple") }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> std::result::Result<CoreNames, A::Error> {
-                for _ in 0..6 { s.next_element::<IgnoredAny>()?.ok_or_else(|| de::Error::custom("short core"))?; }
-                let Syms(v) = s.next_element()?.ok_or_else(|| de::Error::custom("no symbols"))?;
-                while s.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(CoreNames(v))
-            }
-        }
-        d.deserialize_seq(V)
-    }
-}
-
 /// find.ts foldSep
 fn fold_sep(s: &str) -> String { s.chars().filter(|&c| c != '-' && c != '_').collect() }
 
@@ -121,38 +83,54 @@ struct Index {
 }
 
 /// `cache_dir` is the REPO's cache dir (getCacheDir(root, base)); `cache_version` is CACHE_VERSION from TypeScript, so a
-/// format bump that forgets this crate fails loudly instead of misreading segments.
+/// format bump that forgets this crate fails loudly instead of misreading the db. Reads `index.db` (src/cache/index-db.ts)
+/// in ONE read transaction, so the paths, names and `gen` are one save's snapshot.
 fn load_index(root: &Path, cache_dir: &Path, cache_version: &str) -> R<Index> {
-    let meta_raw = std::fs::read(cache_dir.join("meta.json")).map_err(|e| format!("read meta.json in {}: {e}", cache_dir.display()))?;
-    let meta: Meta = serde_json::from_slice(&meta_raw).map_err(|e| format!("meta.json: {e}"))?;
-    if meta.version.as_deref() != Some(cache_version) {
-        return Err(format!("cache version {:?} != expected {cache_version}", meta.version));
-    }
-    let segments = meta.segments.as_ref().ok_or("meta.json has no segment manifest")?;
-    let chunk = meta.chunk.filter(|&c| c > 0).ok_or("meta.json has no chunk size")?;
-    let seg = |name: &str| -> R<PathBuf> {
-        segments.get(name).map(|s| cache_dir.join(&s.file)).ok_or_else(|| format!("manifest has no {name}"))
+    let db = cache_dir.join("index.db");
+    let conn = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|e| format!("open {}: {e}", db.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(|e| format!("busy_timeout: {e}"))?;
+    let tx = conn.unchecked_transaction().map_err(|e| format!("begin: {e}"))?;
+    let meta = |k: &str| -> R<Option<serde_json::Value>> {
+        let v: Option<String> = tx.query_row("SELECT v FROM meta WHERE k = ?1", [k], |r| r.get(0))
+            .map(Some).or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) })
+            .map_err(|e| format!("meta {k}: {e}"))?;
+        v.map(|s| serde_json::from_str(&s).map_err(|e| format!("meta {k}: {e}"))).transpose()
     };
-    let table: Table = serde_json::from_slice(&gunzip_file(&seg("table.json.gz")?)?).map_err(|e| format!("table: {e}"))?;
-    let paths = table.paths;
-    let chunks = paths.len().div_ceil(chunk);
-    let core: Vec<Vec<CoreNames>> = (0..chunks).into_par_iter().map(|n| -> R<Vec<CoreNames>> {
-        serde_json::from_slice::<Vec<CoreNames>>(&gunzip_file(&seg(&format!("core-{n}.json.gz"))?)?).map_err(|e| format!("core-{n}: {e}"))
-    }).collect::<R<_>>()?;
-    let core: Vec<CoreNames> = core.into_iter().flatten().collect();
-    if core.len() != paths.len() { return Err(format!("core has {} files, table {}", core.len(), paths.len())); }
+    let version = meta("version")?;
+    if version.as_ref().and_then(|v| v.as_str()) != Some(cache_version) {
+        return Err(format!("cache version {version:?} != expected {cache_version}"));
+    }
+    let slots = meta("slots")?.and_then(|v| v.as_u64()).ok_or("index.db has no slots")? as usize;
+    let r#gen = meta("gen")?.and_then(|v| v.as_u64()).map(|g| g as u32);
+    let mut paths = vec![String::new(); slots];
+    let mut syms: Vec<String> = vec![String::new(); slots];
+    {
+        let mut st = tx.prepare("SELECT slot, path, sym FROM files").map_err(|e| format!("files: {e}"))?;
+        let mut rows = st.query([]).map_err(|e| format!("files: {e}"))?;
+        while let Some(r) = rows.next().map_err(|e| format!("files: {e}"))? {
+            let slot: usize = r.get::<_, i64>(0).map_err(|e| format!("slot: {e}"))? as usize;
+            if slot >= slots { return Err(format!("slot {slot} >= {slots}")); }
+            paths[slot] = r.get(1).map_err(|e| format!("path: {e}"))?;
+            syms[slot] = r.get(2).map_err(|e| format!("sym: {e}"))?;
+        }
+    }
+    drop(tx);
     let fpath: Vec<String> = paths.par_iter().map(|p| fold_sep(&p.to_lowercase())).collect();
-    let names: Vec<Vec<u8>> = core.par_iter().map(|c| {
+    // '' = a deleted file's slot (no row): no names, never ranked
+    let names: Vec<Vec<u8>> = syms.par_iter().map(|j| -> R<Vec<u8>> {
         let mut v = Vec::new();
-        for (i, n) in c.0.iter().enumerate() {
+        if j.is_empty() { return Ok(v); }
+        let Syms(ns) = serde_json::from_str(j).map_err(|e| format!("sym json: {e}"))?;
+        for (i, n) in ns.iter().enumerate() {
             if i > 0 { v.push(0); }
             v.extend_from_slice(fold_sep(&n.to_lowercase()).as_bytes());
         }
-        v
-    }).collect();
+        Ok(v)
+    }).collect::<R<_>>()?;
     // A '' path is a deleted file's slot (paged keeper save, cache v20): never looked up, never ranked, not counted.
     let by_path: HashMap<String, u32> = paths.iter().enumerate().filter(|(_, p)| !p.is_empty()).map(|(i, p)| (p.clone(), i as u32)).collect();
-    Ok(Index { root: root.to_path_buf(), r#gen: meta.r#gen, paths, by_path, fpath, names })
+    Ok(Index { root: root.to_path_buf(), r#gen, paths, by_path, fpath, names })
 }
 
 // ---------------------------------------------------------------- terms (find.ts parseTerms)
