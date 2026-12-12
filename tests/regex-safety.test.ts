@@ -107,9 +107,12 @@ describe('regex safety (catastrophic backtracking)', () => {
       }
       const re = new RegExp(source, flags.includes('g') ? flags : flags + 'g');
       const input = pumpAttack(r.attack as Attack, QUADRATIC_PROBE_LEN);
-      const t0 = performance.now();
-      input.replace(re, '');
-      const ms = performance.now() - t0;
+      const time = (): number => { const t0 = performance.now(); input.replace(re, ''); return performance.now() - t0; };
+      // Over budget once → time it twice more and judge the fastest run. The full suite runs files in parallel, and
+      // a regex that takes ~250 ms alone took 2.3 s under that load (a different regex each run). A regex that really
+      // is too slow is slow every time, so this only removes the load noise.
+      let ms = time();
+      if (ms > QUADRATIC_BUDGET_MS) ms = Math.min(ms, time(), time());
       if (ms > QUADRATIC_BUDGET_MS) {
         failures.push(`${where}: quadratic, ${Math.round(ms)}ms on ${input.length} chars (budget ${QUADRATIC_BUDGET_MS}ms) — /${source}/${flags}`);
       }
