@@ -174,21 +174,32 @@ export function extractContentTokens(
 export function buildContentTokenPostings(
   files: Iterable<IndexedFile>,
 ): Map<string, string[]> {
-  const postings = new Map<string, string[]>();
-  for (const file of files) {
-    if (file.isTestFile || file.isBarrel || !file.contentTokens) continue;
+  const b = new PostingsBuilder();
+  for (const file of files) b.add(file);
+  return b.finish();
+}
+
+/** buildContentTokenPostings one file at a time (the streamed build feeds it chunk by chunk). Files must arrive in
+ *  index order: each token's list keeps arrival order. */
+export class PostingsBuilder {
+  private postings = new Map<string, string[]>();
+  add(file: IndexedFile): void {
+    if (file.isTestFile || file.isBarrel || !file.contentTokens) return;
     for (const token of Object.keys(file.contentTokens)) {
-      const list = postings.get(token);
-      if (list === undefined) postings.set(token, [file.id]);
+      const list = this.postings.get(token);
+      if (list === undefined) this.postings.set(token, [file.id]);
       else if (list.length <= CONTENT_TOKEN_DF_MAX) list.push(file.id);
     }
   }
-  for (const [token, list] of postings) {
-    if (list.length < CONTENT_TOKEN_DF_MIN || list.length > CONTENT_TOKEN_DF_MAX) {
-      postings.delete(token);
+  finish(): Map<string, string[]> {
+    const postings = this.postings;
+    for (const [token, list] of postings) {
+      if (list.length < CONTENT_TOKEN_DF_MIN || list.length > CONTENT_TOKEN_DF_MAX) {
+        postings.delete(token);
+      }
     }
+    return postings;
   }
-  return postings;
 }
 
 // ---------------------------------------------------------------------------

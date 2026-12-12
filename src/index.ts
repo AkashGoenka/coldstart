@@ -35,8 +35,8 @@ import { addDjangoSyntheticEdges } from './indexer/django-synthetic.js';
 import { buildGraph } from './indexer/graph.js';
 import { isTestPath } from './indexer/tokenize.js';
 import { baseIndexedFile } from './indexer/indexed-file.js';
-import { buildContentTokenPostings } from './indexer/content-tokens.js';
-import { buildSymbolEdges } from './indexer/symbol-edges.js';
+import { buildContentTokenPostings, PostingsBuilder } from './indexer/content-tokens.js';
+import { buildSymbolEdges, symbolEdgeLinker } from './indexer/symbol-edges.js';
 import { getGitHead } from './indexer/git.js';
 import { reconcileChanges } from './indexer/reconcile.js';
 import { patchIndex } from './indexer/patch.js';
@@ -44,7 +44,13 @@ import { lintIndexInvariants } from './indexer/invariants.js';
 import { updateKeeperState, appendRepairLog } from './keeper-state.js';
 import { markInflight, clearInflight, readStaleInflight, describeInflight } from './inflight.js';
 import { patchThreshold } from './constants.js';
-import { loadCachedIndex, loadCachedIndexPaged, saveCachedIndex, getCacheDir, updateCachedGitHead, ensureSketches } from './cache/disk-cache.js';
+import {
+  loadCachedIndex, loadCachedIndexPaged, saveCachedIndex, getCacheDir, updateCachedGitHead, ensureSketches,
+  spillChunk, pageOverSpill, spillChunkSize,
+} from './cache/disk-cache.js';
+import { toLight } from './cache/light.js';
+import { resetParsers } from './indexer/extractors/parser-factory.js';
+import { mkdir, rm } from 'node:fs/promises';
 import { notifySketchesSaved } from './embedder/notify.js';
 import { startMCPServer } from './server/mcp.js';
 import { IndexManager } from './index-manager.js';
@@ -170,8 +176,11 @@ export async function buildIndex(
 
   for (let i = 0; i < walkedFiles.length; i += BATCH_SIZE) {
     const batch = walkedFiles.slice(i, i + BATCH_SIZE);
+    // Results land in walk order, not parse-completion order: resolvers break ties by file order (C# namespace
+    // imports on Serilog came out different on every build), so completion order made builds unrepeatable.
+    const done: Array<IndexedFile | undefined> = new Array(batch.length);
     await Promise.all(
-      batch.map(async (wf) => {
+      batch.map(async (wf, j) => {
         try {
           const id = buildFileId(wf.relativePath);
           // The mark is handed to parseFile rather than set here: this whole
@@ -190,7 +199,7 @@ export async function buildIndex(
             isBarrel: false,
             isTestFile: isTestPath(wf.relativePath),
           };
-          indexedFiles.push(file);
+          done[j] = file;
           langCount[wf.language] = (langCount[wf.language] ?? 0) + 1;
         } catch (err) {
           log(quiet, `[coldstart] Error parsing ${wf.relativePath}: ${err}`);
@@ -199,6 +208,7 @@ export async function buildIndex(
         }
       }),
     );
+    for (const file of done) if (file) indexedFiles.push(file);
 
     const prevMilestone = Math.floor((parsed_count - batch.length) / PROGRESS_INTERVAL);
     const currMilestone = Math.floor(parsed_count / PROGRESS_INTERVAL);
@@ -286,6 +296,171 @@ export async function buildIndex(
     indexedAt: Date.now(),
     gitHead,
   };
+}
+
+/**
+ * The keeper's full build (`--build-once`), streamed so the whole index's heavy data is never in memory at once.
+ * Same output as buildIndex + saveCachedIndex, in three passes:
+ *  1. parse in walk order; every 512 files, spill the chunk's heavy data (full symbols + calls, imports, content
+ *     tokens) to disk in the cache's chunk format and keep the file LIGHT (src/cache/light.ts) + its imports;
+ *  2. link with light data only: packages, imports, synthetic edges, graph, importer counts, barrels;
+ *  3. a streamed save pages each chunk back in, links its calls, adds its postings, writes it and drops it.
+ * A heavy field read on a light file throws, so a step that needs more than light data fails loudly.
+ * JMRI: holding only light data during the parse cut that phase's peak ~783 → ~505 MB (live 162 → 51 MB).
+ */
+export async function streamBuildAndSave(
+  rootDir: string, excludes: string[], includes: string[], quiet: boolean, baseCacheDir: string | undefined,
+): Promise<void> {
+  const start = Date.now();
+  const spillDir = join(getCacheDir(rootDir, baseCacheDir), `spill-${process.pid}`);
+  await rm(spillDir, { recursive: true, force: true });
+  await mkdir(spillDir, { recursive: true });
+  try {
+    markInflight(rootDir, 'walk');
+    log(quiet, '[coldstart] Walking filesystem...');
+    const walkedFiles = await walkDirectory({ rootDir, excludes, includes });
+    log(quiet, `[coldstart] Found ${walkedFiles.length} source files`);
+
+    // --- pass 1: parse + spill ---------------------------------------------
+    log(quiet, '[coldstart] Parsing files...');
+    const files = new Map<string, IndexedFile>();
+    const importsById = new Map<string, string[]>();
+    const langCount: Record<string, number> = {};
+    const CHUNK = spillChunkSize();
+    let pending: IndexedFile[] = [];
+    let spilled = 0;
+    let spillP: Promise<void> = Promise.resolve();
+    const spill = async (): Promise<void> => {
+      await spillP; // one spill in flight: bounds the serialized chunks waiting on gzip
+      const chunk = pending;
+      pending = [];
+      spillP = spillChunk(spillDir, spilled++, chunk);
+      for (const f of chunk) files.set(f.id, toLight(f));
+    };
+    const BATCH_SIZE = 100;
+    const PROGRESS_INTERVAL = 500;
+    let parsedCount = 0;
+    for (let i = 0; i < walkedFiles.length; i += BATCH_SIZE) {
+      const batch = walkedFiles.slice(i, i + BATCH_SIZE);
+      const results: Array<IndexedFile | null> = await Promise.all(batch.map(async (wf) => {
+        try {
+          const id = buildFileId(wf.relativePath);
+          const parsed = await parseFile(wf.absolutePath, wf.language, id,
+            () => markInflight(rootDir, 'parse', wf.relativePath, { done: parsedCount, total: walkedFiles.length }));
+          if (!parsed) return null;
+          if (parsed.timedOut) await reportParseTimeout(rootDir, wf.relativePath);
+          return {
+            ...baseIndexedFile(id, wf.absolutePath, wf.relativePath, wf.language, parsed),
+            importedByCount: 0,
+            transitiveImportedByCount: 0,
+            isBarrel: false,
+            isTestFile: isTestPath(wf.relativePath),
+          };
+        } catch (err) {
+          log(quiet, `[coldstart] Error parsing ${wf.relativePath}: ${err}`);
+          return null;
+        } finally {
+          parsedCount++;
+        }
+      }));
+      // Walk order, not completion order: the table (and so every chunk) comes out the same on every build.
+      for (let j = 0; j < results.length; j++) {
+        const file = results[j];
+        if (!file) continue;
+        files.set(file.id, file); // replaced by its light form when its chunk spills
+        importsById.set(file.id, file.imports);
+        langCount[batch[j].language] = (langCount[batch[j].language] ?? 0) + 1;
+        pending.push(file);
+        if (pending.length === CHUNK) await spill();
+      }
+      const prevMilestone = Math.floor((parsedCount - batch.length) / PROGRESS_INTERVAL);
+      const currMilestone = Math.floor(parsedCount / PROGRESS_INTERVAL);
+      if (currMilestone > prevMilestone || parsedCount === walkedFiles.length) {
+        const pct = Math.round((parsedCount / walkedFiles.length) * 100);
+        log(quiet, `[coldstart] ${parsedCount} / ${walkedFiles.length} parsed (${pct}%)`);
+      }
+    }
+    if (pending.length) await spill();
+    await spillP;
+    // Nothing parses after pass 1: drop the tree-sitter runtime (~80 MB of wasm memory on JMRI, external to the JS
+    // heap) so the next GC during the save can return it.
+    resetParsers();
+
+    // --- pass 2: link, light data only ---------------------------------------
+    markInflight(rootDir, 'resolve');
+    log(quiet, '[coldstart] Resolving imports...');
+    const indexedFiles = [...files.values()];
+    // Resolution reads a file's own imports plus light lookups; imports are the one heavy field it needs.
+    const resolveView = indexedFiles.map((f) => ({
+      id: f.id, path: f.path, relativePath: f.relativePath, language: f.language, packageName: f.packageName,
+      submoduleImportCandidates: f.submoduleImportCandidates, imports: importsById.get(f.id)!,
+    })) as unknown as IndexedFile[];
+    const { edges, unresolved } = await resolveImports(resolveView, rootDir);
+    importsById.clear();
+    log(quiet, `[coldstart] Resolved ${edges.length} edges (${unresolved.length} unresolved)`);
+
+    const fullFileIdSet = new Set(indexedFiles.map(f => f.id));
+    await addRailsSyntheticEdges(indexedFiles, edges, fullFileIdSet, rootDir);
+    await addLaravelSyntheticEdges(indexedFiles, edges, fullFileIdSet, rootDir);
+    await addCSharpSyntheticEdges(indexedFiles, edges, fullFileIdSet, rootDir);
+    await addDjangoSyntheticEdges(indexedFiles, edges, fullFileIdSet, rootDir);
+    if (!quiet) {
+      const langById = new Map(indexedFiles.map(f => [f.id, f.language]));
+      const stats: Record<string, { r: number; u: number }> = {};
+      for (const e of edges)  { const l = langById.get(e.from)!; (stats[l] ??= { r: 0, u: 0 }).r++; }
+      for (const u of unresolved) { const l = langById.get(u.from)!; (stats[l] ??= { r: 0, u: 0 }).u++; }
+      const breakdown = Object.entries(stats)
+        .sort((a, b) => (b[1].r + b[1].u) - (a[1].r + a[1].u))
+        .map(([l, s]) => `${l}(${s.r}/${s.r + s.u})`)
+        .join(', ');
+      if (breakdown) process.stderr.write(`[coldstart] Resolution by language: ${breakdown}\n`);
+    }
+
+    markInflight(rootDir, 'graph');
+    log(quiet, '[coldstart] Building graph...');
+    const { outEdges, inEdges } = buildGraph(indexedFiles.map(f => f.id), edges);
+    for (const file of indexedFiles) {
+      file.importedByCount = inEdges.get(file.id)?.length ?? 0;
+    }
+    for (const file of indexedFiles) {
+      if (file.language === 'typescript' || file.language === 'javascript') {
+        file.isBarrel = (file.reexportRatio ?? 0) > 0.5 && file.importedByCount > 1 && file.exports.length > 0;
+      }
+      file.transitiveImportedByCount = file.importedByCount;
+    }
+    for (const file of indexedFiles) {
+      if (!file.isBarrel) continue;
+      for (const childId of outEdges.get(file.id) ?? []) {
+        const child = files.get(childId);
+        if (child) child.transitiveImportedByCount += file.importedByCount;
+      }
+    }
+
+    const index: CodebaseIndex = {
+      rootDir, files, edges, symbolEdges: [], outEdges, inEdges,
+      contentTokenPostings: new Map(), indexedAt: Date.now(), gitHead: await getGitHead(rootDir),
+    };
+    log(quiet, `[coldstart] Linked ${indexedFiles.length} files in ${((Date.now() - start) / 1000).toFixed(1)}s`);
+    log(quiet, `[coldstart] Languages: ${Object.entries(langCount).map(([l, c]) => `${l}(${c})`).join(', ')}`);
+
+    // --- pass 3: streamed save -------------------------------------------------
+    clearInflight(rootDir);
+    markInflight(rootDir, 'save', undefined, { baseCacheDir });
+    pageOverSpill(index, spillDir);
+    const postings = new PostingsBuilder();
+    const link = symbolEdgeLinker(outEdges, files, inEdges);
+    await saveCachedIndex(index, baseCacheDir, {
+      onChunk: (chunkFiles) => {
+        for (const e of link(chunkFiles)) index.symbolEdges.push(e);
+        for (const f of chunkFiles) postings.add(f);
+      },
+      afterChunks: () => { index.contentTokenPostings = postings.finish(); },
+    });
+    log(quiet, `[coldstart] Indexed and saved ${indexedFiles.length} files in ${((Date.now() - start) / 1000).toFixed(1)}s`);
+  } finally {
+    clearInflight(rootDir, baseCacheDir);
+    await rm(spillDir, { recursive: true, force: true });
+  }
 }
 
 // Bucket an edge specifier into a coarse key for --probe output.
@@ -919,13 +1094,7 @@ async function main(): Promise<void> {
   // memory leaves with this process instead of staying in the keeper's RSS for good.
   if (buildOnce) {
     const finalRoot = resolve(cliRoot);
-    const index = await buildIndex(finalRoot, excludes, includes, quiet);
-    markInflight(finalRoot, 'save', undefined, { baseCacheDir: cacheDir });
-    try {
-      await saveCachedIndex(index, cacheDir);
-    } finally {
-      clearInflight(finalRoot, cacheDir);
-    }
+    await streamBuildAndSave(finalRoot, excludes, includes, quiet, cacheDir);
     process.exit(0);
   }
 

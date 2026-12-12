@@ -59,6 +59,21 @@ export function buildSymbolEdges(
   // definition mapping needs it; without it that pass is skipped.
   inEdges?: Map<string, string[]>,
 ): SymbolEdge[] {
+  return symbolEdgeLinker(outEdges, allFiles, inEdges)(files);
+}
+
+/**
+ * buildSymbolEdges with its repo-wide lookups (exports, suffix index, C++ caches) built ONCE, for linking the files
+ * in several calls: the streamed build links one 512-file chunk at a time (rebuilding the lookups per chunk cost
+ * ~0.7 s on JMRI). Each file's edges depend only on that file plus the light fields of `allFiles`, so the
+ * concatenated output equals one buildSymbolEdges over every file. `allFiles`' exports and C++ fields must not
+ * change between calls.
+ */
+export function symbolEdgeLinker(
+  outEdges: Map<string, string[]>,
+  allFiles: Map<string, IndexedFile>,
+  inEdges?: Map<string, string[]>,
+): (files: IndexedFile[]) => SymbolEdge[] {
   // Pre-build export lookup: fileId → Set<exportedSymbolName>
   const exportsByFile = new Map<string, Set<string>>();
   // Suffix index for qualified names: fileId → Map<suffix, fullExportName>.
@@ -143,6 +158,7 @@ export function buildSymbolEdges(
     return cls !== undefined && cppMemberClasses.get(name) === cls;
   };
 
+  return (files: IndexedFile[]): SymbolEdge[] => {
   const edges: SymbolEdge[] = [];
 
   for (const file of files) {
@@ -232,4 +248,5 @@ export function buildSymbolEdges(
   }
 
   return edges;
+  };
 }

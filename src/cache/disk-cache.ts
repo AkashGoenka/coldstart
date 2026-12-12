@@ -117,6 +117,79 @@ const RESOLVER_FIELDS = [
 const EMPTY_CORE: CoreFile = ['markdown', 0, 0, 0, 0, 0, [], 0];
 const EMPTY_BUILD: BuildFile = { e: [], i: [], h: '', s: [] };
 
+/** One file's core tuple and build entry, as every save and the streamed build's spill write them. */
+function encodeFile(f: IndexedFile): [CoreFile, BuildFile] {
+  const flags = (f.isBarrel ? 1 : 0) | (f.isTestFile ? 2 : 0) | (f.hasDefaultExport ? 4 : 0);
+  const core: CoreFile = [
+    f.language, f.lineCount, f.tokenEstimate, f.importedByCount, f.transitiveImportedByCount,
+    flags,
+    f.symbols.map((s): SlimSymbol => [
+      s.name, s.kind, s.startLine, s.endLine, s.isExported ? 1 : 0,
+      s.extendsName ?? 0, s.implementsNames.length ? s.implementsNames : 0,
+    ]),
+    f.contentTokens ?? 0,
+  ];
+  const extras: Record<string, unknown> = {};
+  for (const k of RESOLVER_FIELDS) if (f[k] !== undefined) extras[k] = f[k];
+  const build: BuildFile = {
+    e: f.exports, i: f.imports, h: f.hash,
+    s: f.symbols.map((s): BuildSymbol => [
+      s.calls.map((c): [string, number] => [c.name, c.line]),
+      s.annotations?.length ? s.annotations : 0,
+    ]),
+    ...(f.reexportRatio !== undefined ? { rr: f.reexportRatio } : {}),
+    ...(f.packageName !== undefined ? { pn: f.packageName } : {}),
+    ...(Object.keys(extras).length ? { x: extras } : {}),
+  };
+  return [core, build];
+}
+
+// ---------------------------------------------------------------------------
+// Streamed build: spill
+// ---------------------------------------------------------------------------
+
+/** Write chunk `n` of a build in progress (its files, full, in table order) to the spill dir, in the cache's own
+ *  core/build chunk format, gzip level 1 (it is read back once, minutes at most later). Counts that the link pass
+ *  fills in later are stale in the spill; hydration takes every light field from memory (mergeLightInto). */
+export function spillChunk(spillDir: string, n: number, files: IndexedFile[]): Promise<void> {
+  // NOT async, on purpose: everything is serialized synchronously and only the two buffers cross the await (in
+  // writeSpill). An async function keeps its locals (the files, the encoded tuples) alive while it waits on gzip
+  // and the disk; objects alive across that wait get promoted to V8's old space, which on a small repo grew the
+  // build's peak by tens of MB.
+  const core: CoreFile[] = [];
+  const build: BuildFile[] = [];
+  for (const f of files) { const [c, b] = encodeFile(f); core.push(c); build.push(b); }
+  return writeSpill(spillDir, n, Buffer.from(JSON.stringify(core)), Buffer.from(JSON.stringify(build)));
+}
+
+async function writeSpill(spillDir: string, n: number, coreRaw: Buffer, buildRaw: Buffer): Promise<void> {
+  const [coreGz, buildGz] = await Promise.all([gzip(coreRaw, { level: 1 }), gzip(buildRaw, { level: 1 })]);
+  await Promise.all([
+    writeFile(join(spillDir, `core-${n}.json.gz`), coreGz),
+    writeFile(join(spillDir, `build-${n}.json.gz`), buildGz),
+  ]);
+}
+
+/** Make `index` (every file light, in table order) a paged index over the spill, so a streamed save can page each
+ *  chunk in. The chunk size must be the save's. */
+export function pageOverSpill(index: CodebaseIndex, spillDir: string): void {
+  const slots = [...index.files.keys()];
+  const chunkCount = Math.ceil(slots.length / FILES_CHUNK_SIZE);
+  const manifest: Manifest = {};
+  for (let n = 0; n < chunkCount; n++) {
+    manifest[`core-${n}.json.gz`] = { file: `core-${n}.json.gz`, h: '' };
+    manifest[`build-${n}.json.gz`] = { file: `build-${n}.json.gz`, h: '' };
+  }
+  const order = new Map<string, number>();
+  slots.forEach((id, i) => order.set(id, i));
+  pagers.set(index, {
+    dir: spillDir, chunk: FILES_CHUNK_SIZE, slots, order, nextOrder: slots.length,
+    ctIndex: new Map(), savedFp: [], manifest,
+  });
+}
+
+export function spillChunkSize(): number { return FILES_CHUNK_SIZE; }
+
 // ---------------------------------------------------------------------------
 // Save
 // ---------------------------------------------------------------------------
@@ -178,9 +251,19 @@ export async function ensureSketches(index: CodebaseIndex, baseCacheDir?: string
   return true;
 }
 
+/** A streamed save (the keeper's build child, streamBuildAndSave in src/index.ts): the index is paged over its spill
+ *  (spillChunks + pageOverSpill) and the build finishes each chunk while the save holds it. `onChunk` gets the
+ *  chunk's files, full, in table order; `afterChunks` runs once every chunk is written, before the graph and
+ *  callgraph segments are encoded (so it can finalize postings; symbol edges are complete by then). */
+export interface SaveStream {
+  onChunk(files: IndexedFile[]): void;
+  afterChunks(): void;
+}
+
 export async function saveCachedIndex(
   index: CodebaseIndex,
   baseCacheDir?: string,
+  stream?: SaveStream,
 ): Promise<void> {
   if (index.profile && index.profile !== 'full') {
     throw new Error(`refusing to save a partial index (profile=${index.profile}) — it would clobber the keeper's full cache`);
@@ -212,8 +295,11 @@ export async function saveCachedIndex(
     if (old.version === CACHE_VERSION && old.segments) prevSegs = old.segments;
   } catch { /* no prior cache */ }
   const segs: Manifest = {};
-  const put = async (name: string, data: unknown, gz: boolean): Promise<void> => {
-    const raw = Buffer.from(typeof data === 'string' ? data : JSON.stringify(data));
+  // put serializes synchronously and only the bytes cross the awaits in putRaw (see spillChunk: an async
+  // function's locals stay alive, and get promoted, while it waits on gzip and the disk).
+  const put = (name: string, data: unknown, gz: boolean): Promise<void> =>
+    putRaw(name, Buffer.from(typeof data === 'string' ? data : JSON.stringify(data)), gz);
+  const putRaw = async (name: string, raw: Buffer, gz: boolean): Promise<void> => {
     const h = createHash('sha1').update(raw).digest('base64url');
     const prev = prevSegs[name];
     if (prev && prev.h === h && await exists(join(dir, prev.file))) { segs[name] = prev; return; }
@@ -263,7 +349,7 @@ export async function saveCachedIndex(
   // is synchronous, so the encoded segments are one consistent snapshot.
   const reuse = new Set<number>();
   const chunkFp: string[] = [];
-  if (pager) {
+  if (pager && !stream) {
     for (let n = 0; n < chunkCount; n++) {
       chunkFp[n] = chunkFingerprint(index, paths, n, FILES_CHUNK_SIZE);
       let anyLight = false, anyFull = false;
@@ -330,36 +416,38 @@ export async function saveCachedIndex(
     if (pager) chunkFp[n] = chunkFingerprint(index, paths, n, FILES_CHUNK_SIZE);
     const core: CoreFile[] = [];
     const build: BuildFile[] = [];
-    for (let i = start; i < Math.min(start + FILES_CHUNK_SIZE, paths.length); i++) {
+    const end = Math.min(start + FILES_CHUNK_SIZE, paths.length);
+    if (stream) {
+      // Streamed build: page this chunk in, let the build finish it (call edges, postings), write it, drop it —
+      // so only one chunk's heavy data is in memory at a time. The build child is the only writer (no keeper
+      // patch can interleave), so awaiting inside the loop is safe here and nowhere else.
+      if (pager) await hydrateChunk(index, pager, n);
+      const full: IndexedFile[] = [];
+      for (let i = start; i < end; i++) if (paths[i]) full.push(index.files.get(paths[i])!);
+      stream.onChunk(full);
+    }
+    for (let i = start; i < end; i++) {
       if (!paths[i]) { core.push(EMPTY_CORE); build.push(EMPTY_BUILD); continue; }
       const f = index.files.get(paths[i])!;
-      encoded.push(f);
-      const flags = (f.isBarrel ? 1 : 0) | (f.isTestFile ? 2 : 0) | (f.hasDefaultExport ? 4 : 0);
-      core.push([
-        f.language, f.lineCount, f.tokenEstimate, f.importedByCount, f.transitiveImportedByCount,
-        flags,
-        f.symbols.map((s): SlimSymbol => [
-          s.name, s.kind, s.startLine, s.endLine, s.isExported ? 1 : 0,
-          s.extendsName ?? 0, s.implementsNames.length ? s.implementsNames : 0,
-        ]),
-        f.contentTokens ?? 0,
-      ]);
-      const extras: Record<string, unknown> = {};
-      for (const k of RESOLVER_FIELDS) if (f[k] !== undefined) extras[k] = f[k];
-      build.push({
-        e: f.exports, i: f.imports, h: f.hash,
-        s: f.symbols.map((s): BuildSymbol => [
-          s.calls.map((c): [string, number] => [c.name, c.line]),
-          s.annotations?.length ? s.annotations : 0,
-        ]),
-        ...(f.reexportRatio !== undefined ? { rr: f.reexportRatio } : {}),
-        ...(f.packageName !== undefined ? { pn: f.packageName } : {}),
-        ...(Object.keys(extras).length ? { x: extras } : {}),
-      });
+      if (!stream) encoded.push(f);
+      const [c, b] = encodeFile(f);
+      core.push(c);
+      build.push(b);
     }
-    writes.push(put(`core-${n}.json.gz`, core, true));
-    writes.push(put(`build-${n}.json.gz`, build, true));
+    if (stream) {
+      // Serialize (inside put, synchronously), drop the chunk back to light, THEN wait on gzip and the disk: nothing
+      // of this chunk but its bytes is alive across the await.
+      const written = Promise.all([put(`core-${n}.json.gz`, core, true), put(`build-${n}.json.gz`, build, true)]);
+      core.length = 0;
+      build.length = 0;
+      for (let i = start; i < end; i++) if (paths[i]) index.files.set(paths[i], toLight(index.files.get(paths[i])!));
+      await written;
+    } else {
+      writes.push(put(`core-${n}.json.gz`, core, true));
+      writes.push(put(`build-${n}.json.gz`, build, true));
+    }
   }
+  stream?.afterChunks();
   for (const id of paths) {
     const f = id ? index.files.get(id)! : undefined;
     fps.push(f ? [f.mtimeMs ?? 0, f.sizeBytes ?? 0] : [0, 0]);
