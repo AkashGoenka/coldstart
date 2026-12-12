@@ -85,7 +85,9 @@ const EDGE_INSERT = {
   [KIND_EDGES]: 'INSERT INTO edges VALUES (?,?,?,?,?,?)',
   [KIND_CALLS]: 'INSERT INTO call_edges VALUES (?,?,?,?,?,?,?,?,?,?)',
 } as const;
-const BATCH = 20_000; // rows per runMany call: bounds the JS arrays handed across
+// Rows per runMany call. Small on purpose: a batch lives across many scavenges, and under the keeper's
+// --max-semi-space-size=1 it is promoted to old space; 20k-row batches cost a JMRI rebuild ~+50-90 MB peak, 1k ~0.
+const BATCH = 1000;
 
 const sha = (s: string): string => createHash('sha1').update(s).digest('base64url');
 
@@ -112,6 +114,12 @@ function splitRef(r: SymRef): [Val, Val, Val] {
   if (typeof r === 'number') return [r, null, null];
   if (typeof r === 'string') return [null, null, r];
   return [r[0], r[1], null];
+}
+function refKey(r: SymRef): number | string {
+  return typeof r === 'number' ? r : typeof r === 'string' ? `r:${fileOfRef(r)}` : r[0];
+}
+function refStr(r: SymRef): string {
+  return typeof r === 'number' ? String(r) : typeof r === 'string' ? JSON.stringify(r) : `${r[0]}:${r[1]}`;
 }
 function joinRef(slot: Val, si: Val, raw: Val): SymRef {
   if (raw !== null) return raw as string;
@@ -194,8 +202,7 @@ export class IndexDbWriter {
    */
   finish(args: {
     index: CodebaseIndex; gen: number; paths: string[]; fps: Array<[number, number]>;
-    edges: CoreEdge[]; edgeKeys: string[]; out: number[][]; inn: number[][];
-    postingsJson: string; symEdges: SlimSymbolEdge[]; symKeys: string[];
+    edges: CoreEdge[]; out: number[][]; inn: number[][]; postingsJson: string; symEdges: SlimSymbolEdge[];
   }): void {
     this.guard(() => {
       const { db } = this;
@@ -240,8 +247,15 @@ export class IndexDbWriter {
       if (prevP !== ph) db.runMany('INSERT OR REPLACE INTO blobs VALUES (?,?,?)', [['postings', ph, args.postingsJson]]);
 
       // edge lists, order-exact
-      syncRuns(db, KIND_EDGES, args.edges.map(([f, t, type, spec]) => [f, t, type, spec]), args.edgeKeys);
-      syncRuns(db, KIND_CALLS, args.symEdges.map(([f, t, ty, line]) => [...splitRef(f), ...splitRef(t), ty, line]), args.symKeys);
+      // rows are produced on demand (never the whole list as row arrays: that cost a JMRI rebuild ~+110 MB peak).
+      // Run key = the source file's slot (a raw, unresolvable source keeps its file part).
+      const { edges, symEdges } = args;
+      syncRuns(db, KIND_EDGES, edges.length, (i) => edges[i][0],
+        (i) => { const e = edges[i]; return `${e[0]},${e[1]},${e[2]},${JSON.stringify(e[3])}\n`; },
+        (i) => edges[i] as Val[]);
+      syncRuns(db, KIND_CALLS, symEdges.length, (i) => refKey(symEdges[i][0]),
+        (i) => { const e = symEdges[i]; return `${refStr(e[0])},${refStr(e[1])},${e[2]},${e[3]}\n`; },
+        (i) => { const [f, t, ty, line] = symEdges[i]; return [...splitRef(f), ...splitRef(t), ty, line]; });
 
       const ix = args.index;
       const meta: Record<string, unknown> = {
@@ -273,13 +287,20 @@ function logFail(e: unknown): void {
  * deleted); anything else is written at the cursor, with a `seq` between its neighbours. A patch removes a file's
  * edges where they were and appends its new ones at the end (src/indexer/patch.ts), so a one-file edit rewrites one run.
  */
-function syncRuns(db: NativeDb, kind: number, rows: Val[][], keys: string[]): void {
+function syncRuns(
+  db: NativeDb, kind: number, n: number,
+  keyOf: (i: number) => number | string, rowStr: (i: number) => string, row: (i: number) => Val[],
+): void {
   const table = EDGE_TABLE[kind as 0 | 1], insert = EDGE_INSERT[kind as 0 | 1];
   const mem: Array<{ key: string; start: number; end: number; h: string }> = [];
-  for (let i = 0; i < rows.length;) {
-    let j = i + 1;
-    while (j < rows.length && keys[j] === keys[i]) j++;
-    mem.push({ key: keys[i], start: i, end: j, h: sha(JSON.stringify(rows.slice(i, j))) });
+  // Every save hashes every run (that IS the compare), so this loop is the hot part of a keeper save: one string per
+  // run, one sha1 per run, keys compared as numbers — no per-row JSON, arrays or slices (those cost JMRI ~240 ms).
+  for (let i = 0; i < n;) {
+    const key = keyOf(i);
+    let str = '';
+    let j = i;
+    do { str += rowStr(j); j++; } while (j < n && keyOf(j) === key);
+    mem.push({ key: String(key), start: i, end: j, h: sha(str) });
     i = j;
   }
   const stored = db.query('SELECT seq, key, h FROM runs WHERE kind = ? ORDER BY seq', [kind])
@@ -328,14 +349,15 @@ function syncRuns(db: NativeDb, kind: number, rows: Val[][], keys: string[]): vo
   }
   runMany(db, `DELETE FROM ${table} WHERE run = ?`, del.map((s) => [s]));
   runMany(db, 'DELETE FROM runs WHERE kind = ? AND seq = ?', del.map((s) => [kind, s]));
-  const edgeRows: Val[][] = [];
-  const runRows: Val[][] = [];
+  runMany(db, 'INSERT INTO runs VALUES (?,?,?,?,?)', ins.map(({ seq, run }) => [kind, seq, run.key, run.end - run.start, run.h]));
+  let batch: Val[][] = [];
   for (const { seq, run } of ins) {
-    runRows.push([kind, seq, run.key, run.end - run.start, run.h]);
-    for (let i = run.start; i < run.end; i++) edgeRows.push([seq, i - run.start, ...rows[i]]);
+    for (let i = run.start; i < run.end; i++) {
+      batch.push([seq, i - run.start, ...row(i)]);
+      if (batch.length >= BATCH) { db.runMany(insert, batch); batch = []; }
+    }
   }
-  runMany(db, 'INSERT INTO runs VALUES (?,?,?,?,?)', runRows);
-  runMany(db, insert, edgeRows);
+  if (batch.length) db.runMany(insert, batch);
 }
 
 /** The source file of an edge endpoint id (`path` or `path#symbol`): the run key. */

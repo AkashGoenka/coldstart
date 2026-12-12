@@ -48,7 +48,7 @@ import {
   EMPTY_CORE, EMPTY_BUILD, encodeFile, decodeFile, decodeGraph, decodeSymbolEdges, SYMBOL_EDGE_TYPES,
   type CoreFile, type BuildFile, type CoreEdge, type SymRef, type SlimSymbolEdge, type GraphSeg,
 } from './codec.js';
-import { IndexDbWriter, fileOfRef } from './index-db.js';
+import { IndexDbWriter } from './index-db.js';
 import { CACHE_VERSION, coldstartHome } from '../constants.js';
 import { sketchesJsonl } from '../embedder/sketch.js';
 import {
@@ -445,12 +445,11 @@ export async function saveCachedIndex(
     writes.push(writeFile(join(dir, `g${gen}-sketches.jsonl`), sketchesJsonl(index)));
 
     await Promise.all(writes);
-  // index.db commits just before meta.json; its gen then names the generation meta.json is about to commit
-  idb?.finish({
-    index, gen, paths, fps, edges: graphSeg.edges, edgeKeys: keptEdges.map((e) => e.from),
-    out: graphSeg.out, inn: graphSeg.in, postingsJson: JSON.stringify(postings),
-    symEdges, symKeys: index.symbolEdges.map((e) => fileOfRef(e.from)),
-  });
+    // index.db commits just before meta.json; its gen then names the generation meta.json is about to commit
+    idb?.finish({
+      index, gen, paths, fps, edges: graphSeg.edges,
+      out: graphSeg.out, inn: graphSeg.in, postingsJson: JSON.stringify(postings), symEdges,
+    });
 
     // meta last = commit marker
     const meta: CacheMeta & { version: string; gen: number; chunk: number; segments: Manifest } = {
