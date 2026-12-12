@@ -4,10 +4,11 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 
 /**
- * The SQLite binding in the native module (crates/find/src/db.rs): the one SQLite engine in the process. CI runs this on
- * ubuntu/windows/macos, so it is also the check that the bundled SQLite builds and opens files on each OS.
+ * The SQLite binding in the native module (crates/find/src/db.rs, wrapped by loadDb in src/cache/index-db.ts): the one
+ * SQLite engine in the process. CI runs this on ubuntu/windows/macos, so it is also the check that the bundled SQLite
+ * builds and opens files on each OS.
  */
-const { Db } = (await import(new URL('../native/index.js', import.meta.url).href)) as typeof import('../native/index.js');
+const Db = await (await import('../src/cache/index-db.js')).loadDb();
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-native-db-'));
 afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -25,7 +26,7 @@ describe('native Db', () => {
     expect(n).toBe(2);
     const rows = db.query('SELECT a, b, c, d, e, typeof(b), typeof(c) FROM t ORDER BY rowid');
     expect(rows[0].slice(0, 4)).toEqual([null, 42, 1.5, 'héllo ✓ 𝄞']);
-    expect(Buffer.from(rows[0][4] as Buffer)).toEqual(Buffer.from([0, 1, 255]));
+    expect(Buffer.from(rows[0][4] as unknown as Buffer)).toEqual(Buffer.from([0, 1, 255]));
     expect(rows[0].slice(5)).toEqual(['integer', 'real']);
     expect(rows[1].slice(0, 4)).toEqual([-7, 2 ** 53 - 1, 1765000000000.25, '']);
     expect(db.query('SELECT d FROM t WHERE a = ?', [-7])).toEqual([['']]);

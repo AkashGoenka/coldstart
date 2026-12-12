@@ -14,6 +14,7 @@ import {
   saveCachedIndex, loadCachedIndex, loadCachedIndexPaged, getCacheDir, setChunkSizeForTests,
 } from '../src/cache/disk-cache.js';
 import { isLight, LightAccessError } from '../src/cache/light.js';
+import { loadIndexDb } from '../src/cache/index-db.js';
 import { patchIndex } from '../src/indexer/patch.js';
 import { lintIndexInvariants } from '../src/indexer/invariants.js';
 import { nativeRank } from '../src/server/native-rank.js';
@@ -94,6 +95,10 @@ describe('paged keeper index = full index, after every edit', () => {
         await saveCachedIndex(P, pagedBase);
         const fromPaged = await loadCachedIndex(root, pagedBase, 'full');
         expect(dump(fromPaged), `${fx} ${st.name}`).toBe(dump(await loadCachedIndex(root, fullBase, 'full')));
+        // index.db (written by the same saves) decodes to exactly what the gz cache decodes to, paged and full
+        expect(dump(await loadIndexDb(getCacheDir(root, pagedBase))), `${fx} ${st.name}: paged index.db`).toBe(dump(fromPaged));
+        expect(dump(await loadIndexDb(getCacheDir(root, fullBase))), `${fx} ${st.name}: full index.db`)
+          .toBe(dump(await loadCachedIndex(root, fullBase, 'full')));
         for (const f of P.files.values()) expect(isLight(f), `${fx} ${st.name}: ${f.id} light after save`).toBe(true);
       }
 

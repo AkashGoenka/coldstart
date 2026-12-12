@@ -43,10 +43,12 @@ import { createHash } from 'node:crypto';
 
 import { gzip as gzipCb, gunzip as gunzipCb } from 'node:zlib';
 import { promisify } from 'node:util';
-import type {
-  CodebaseIndex, CacheMeta, IndexedFile, SymbolNode, Edge, SymbolEdge,
-  Language, SymbolKind, EdgeType, SymbolEdgeType, CallSite,
-} from '../types.js';
+import type { CodebaseIndex, CacheMeta, IndexedFile } from '../types.js';
+import {
+  EMPTY_CORE, EMPTY_BUILD, encodeFile, decodeFile, decodeGraph, decodeSymbolEdges, SYMBOL_EDGE_TYPES,
+  type CoreFile, type BuildFile, type CoreEdge, type SymRef, type SlimSymbolEdge, type GraphSeg,
+} from './codec.js';
+import { IndexDbWriter, fileOfRef } from './index-db.js';
 import { CACHE_VERSION, coldstartHome } from '../constants.js';
 import { sketchesJsonl } from '../embedder/sketch.js';
 import {
@@ -76,72 +78,6 @@ function cacheKey(rootDir: string): string {
 export function getCacheDir(rootDir: string, baseCacheDir?: string): string {
   const base = baseCacheDir ?? defaultCacheDir();
   return join(base, cacheKey(rootDir));
-}
-
-// ---------------------------------------------------------------------------
-// Serialized shapes (tuples keep both bytes and parse time down)
-// ---------------------------------------------------------------------------
-
-// [name, kind, startLine, endLine, exported(0|1), extendsName|0, implementsNames|0]
-type SlimSymbol = [string, SymbolKind, number, number, number, string | 0, string[] | 0];
-// [language, lineCount, tokenEstimate, importedByCount, transitiveImportedByCount,
-//  flags(1=barrel|2=test|4=hasDefaultExport), symbols, contentTokens|0]
-type CoreFile = [Language, number, number, number, number, number, SlimSymbol[], Record<string, number> | 0];
-// [fromRef, toRef, edgeType, specifier]
-type CoreEdge = [number, number, EdgeType, string];
-// symbol ref: fileRef (a file endpoint) | [fileRef, symbolIndex] | raw string fallback
-type SymRef = number | [number, number] | string;
-type SlimSymbolEdge = [SymRef, SymRef, number, number]; // [from, to, typeIdx, line(0=unknown)]
-// [calls [name,line][], annotations|0] per symbol, aligned to the core symbols array
-type BuildSymbol = [Array<[string, number]>, string[] | 0];
-interface BuildFile {
-  e: string[];                            // exports
-  i: string[];                            // imports
-  h: string;                              // hash
-  s: BuildSymbol[];                       // per-symbol build data
-  rr?: number;                            // reexportRatio
-  pn?: string;                            // packageName
-  x?: Record<string, unknown>;            // resolver-specific optional fields
-}
-
-const SYMBOL_EDGE_TYPES: SymbolEdgeType[] = ['calls', 'extends', 'implements', 'exports'];
-const RESOLVER_FIELDS = [
-  'constantReferences', 'partialDeclarations', 'eloquentRelations',
-  'containerResolutions', 'djangoConventionRefs', 'submoduleImportCandidates',
-  'cppDeclarations',
-] as const;
-
-// A deleted file's slot in a paged save (v20): '' in the table, these in its core/build chunk and [0,0] in
-// fingerprints. Every reader skips a slot whose path is ''. Slots are only compacted by a save of a non-paged
-// index (a full build), so a delete in the keeper re-encodes one chunk instead of renumbering the whole table.
-const EMPTY_CORE: CoreFile = ['markdown', 0, 0, 0, 0, 0, [], 0];
-const EMPTY_BUILD: BuildFile = { e: [], i: [], h: '', s: [] };
-
-/** One file's core tuple and build entry, as every save and the streamed build's spill write them. */
-function encodeFile(f: IndexedFile): [CoreFile, BuildFile] {
-  const flags = (f.isBarrel ? 1 : 0) | (f.isTestFile ? 2 : 0) | (f.hasDefaultExport ? 4 : 0);
-  const core: CoreFile = [
-    f.language, f.lineCount, f.tokenEstimate, f.importedByCount, f.transitiveImportedByCount,
-    flags,
-    f.symbols.map((s): SlimSymbol => [
-      s.name, s.kind, s.startLine, s.endLine, s.isExported ? 1 : 0,
-      s.extendsName ?? 0, s.implementsNames.length ? s.implementsNames : 0,
-    ]),
-    f.contentTokens ?? 0,
-  ];
-  const extras: Record<string, unknown> = {};
-  for (const k of RESOLVER_FIELDS) if (f[k] !== undefined) extras[k] = f[k];
-  const build: BuildFile = {
-    e: f.exports, i: f.imports, h: f.hash,
-    s: f.symbols.map((s): BuildSymbol => [
-      s.calls.map((c): [string, number] => [c.name, c.line]),
-      s.annotations?.length ? s.annotations : 0,
-    ]),
-    ...(f.reexportRatio !== undefined ? { rr: f.reexportRatio } : {}),
-    ...(f.packageName !== undefined ? { pn: f.packageName } : {}),
-    ...(Object.keys(extras).length ? { x: extras } : {}),
-  };
-  return [core, build];
 }
 
 // ---------------------------------------------------------------------------
@@ -288,229 +224,252 @@ export async function saveCachedIndex(
   // (a save racing a load can never serve a mixed-generation index).
   let gen = 1;
   let prevSegs: Manifest = {};
+  let prevGen: number | undefined;
   try {
     const old = JSON.parse(await readFile(join(dir, 'meta.json'), 'utf-8')) as { gen?: number; version?: string; segments?: Manifest };
     if (typeof old.gen === 'number' && Number.isFinite(old.gen)) gen = old.gen + 1;
     // Reuse only files written by this exact format.
-    if (old.version === CACHE_VERSION && old.segments) prevSegs = old.segments;
+    if (old.version === CACHE_VERSION && old.segments) { prevSegs = old.segments; prevGen = old.gen; }
   } catch { /* no prior cache */ }
+  // index.db (SQLite, src/cache/index-db.ts) is written in the same save. A reused chunk's rows are left alone only
+  // while the db holds exactly the previous generation; otherwise every chunk is encoded so every row is compared.
+  const idb = await IndexDbWriter.open(dir, prevGen);
   const segs: Manifest = {};
-  // put serializes synchronously and only the bytes cross the awaits in putRaw (see spillChunk: an async
-  // function's locals stay alive, and get promoted, while it waits on gzip and the disk).
-  const put = (name: string, data: unknown, gz: boolean): Promise<void> =>
-    putRaw(name, Buffer.from(typeof data === 'string' ? data : JSON.stringify(data)), gz);
-  const putRaw = async (name: string, raw: Buffer, gz: boolean): Promise<void> => {
-    const h = createHash('sha1').update(raw).digest('base64url');
-    const prev = prevSegs[name];
-    if (prev && prev.h === h && await exists(join(dir, prev.file))) { segs[name] = prev; return; }
-    const file = `g${gen}-${name}`;
-    const path = join(dir, file);
-    // temp + rename: a reader never sees a half-written segment
-    await writeFile(path + '.tmp', gz ? await gzip(raw) : raw);
-    await rename(path + '.tmp', path);
-    segs[name] = { file, h };
-  };
+  try {
+    // put serializes synchronously and only the bytes cross the awaits in putRaw (see spillChunk: an async
+    // function's locals stay alive, and get promoted, while it waits on gzip and the disk).
+    const put = (name: string, data: unknown, gz: boolean): Promise<void> =>
+      putRaw(name, Buffer.from(typeof data === 'string' ? data : JSON.stringify(data)), gz);
+    const putRaw = async (name: string, raw: Buffer, gz: boolean): Promise<void> => {
+      const h = createHash('sha1').update(raw).digest('base64url');
+      const prev = prevSegs[name];
+      if (prev && prev.h === h && await exists(join(dir, prev.file))) { segs[name] = prev; return; }
+      const file = `g${gen}-${name}`;
+      const path = join(dir, file);
+      // temp + rename: a reader never sees a half-written segment
+      await writeFile(path + '.tmp', gz ? await gzip(raw) : raw);
+      await rename(path + '.tmp', path);
+      segs[name] = { file, h };
+    };
 
-  // --- file table + per-file refs -----------------------------------------
-  // A paged (keeper) index keeps every saved file in its slot: deleted files leave '' (see EMPTY_CORE), new
-  // files are appended. Map order = slot order by construction (patch appends new ids to the Map; a re-added id
-  // lands at the end of both). Anything else (a full build) is written compact.
-  const pager = pagerOf(index);
-  const paths: string[] = [];
-  const refOf = new Map<string, number>();
-  if (pager) {
-    let last = -1;
-    const append: string[] = [];
-    for (const id of index.files.keys()) {
-      const s = pager.order.get(id);
-      if (s !== undefined && s < pager.slots.length && pager.slots[s] === id && s > last) {
-        refOf.set(id, s);
-        last = s;
-      } else {
-        append.push(id);
+    // --- file table + per-file refs -----------------------------------------
+    // A paged (keeper) index keeps every saved file in its slot: deleted files leave '' (see EMPTY_CORE), new
+    // files are appended. Map order = slot order by construction (patch appends new ids to the Map; a re-added id
+    // lands at the end of both). Anything else (a full build) is written compact.
+    const pager = pagerOf(index);
+    const paths: string[] = [];
+    const refOf = new Map<string, number>();
+    if (pager) {
+      let last = -1;
+      const append: string[] = [];
+      for (const id of index.files.keys()) {
+        const s = pager.order.get(id);
+        if (s !== undefined && s < pager.slots.length && pager.slots[s] === id && s > last) {
+          refOf.set(id, s);
+          last = s;
+        } else {
+          append.push(id);
+        }
       }
-    }
-    for (let i = 0; i < pager.slots.length; i++) {
-      const id = pager.slots[i];
-      paths.push(id && refOf.get(id) === i ? id : '');
-    }
-    for (const id of append) { refOf.set(id, paths.length); paths.push(id); }
-  } else {
-    for (const id of index.files.keys()) {
-      refOf.set(id, paths.length);
-      paths.push(id);
-    }
-  }
-  const chunkCount = Math.ceil(paths.length / FILES_CHUNK_SIZE);
-
-  // Paged: a chunk is re-encoded unless every file in it is light AND its light fingerprint equals the one
-  // recorded when it was last written (then it is, by construction, what is on disk). A chunk that must be
-  // re-encoded but still holds light files is paged in first. All paging happens BEFORE the encode below, which
-  // is synchronous, so the encoded segments are one consistent snapshot.
-  const reuse = new Set<number>();
-  const chunkFp: string[] = [];
-  if (pager && !stream) {
-    for (let n = 0; n < chunkCount; n++) {
-      chunkFp[n] = chunkFingerprint(index, paths, n, FILES_CHUNK_SIZE);
-      let anyLight = false, anyFull = false;
-      for (let i = n * FILES_CHUNK_SIZE; i < Math.min((n + 1) * FILES_CHUNK_SIZE, paths.length); i++) {
-        const f = paths[i] ? index.files.get(paths[i]) : undefined;
-        if (!f) continue;
-        if (isLight(f)) anyLight = true; else anyFull = true;
+      for (let i = 0; i < pager.slots.length; i++) {
+        const id = pager.slots[i];
+        paths.push(id && refOf.get(id) === i ? id : '');
       }
-      const core = prevSegs[`core-${n}.json.gz`], build = prevSegs[`build-${n}.json.gz`];
-      if (!anyFull && chunkFp[n] === pager.savedFp[n] && core && build
-        && await exists(join(dir, core.file)) && await exists(join(dir, build.file))) {
-        reuse.add(n);
-      } else if (anyLight) {
-        await hydrateChunk(index, pager, n);
-      }
-    }
-  }
-
-  // The paging above awaited; the keeper serializes patches and saves (IndexManager.exclusive), so nothing can
-  // have moved — but a reused chunk that DID move would silently stale the disk, so check it, synchronously.
-  if (pager) {
-    for (const n of reuse) {
-      if (chunkFingerprint(index, paths, n, FILES_CHUNK_SIZE) !== chunkFp[n]) {
-        throw new Error(`paged save: chunk ${n} changed while the save was paging — retry`);
-      }
-      for (let i = n * FILES_CHUNK_SIZE; i < Math.min((n + 1) * FILES_CHUNK_SIZE, paths.length); i++) {
-        const f = paths[i] ? index.files.get(paths[i]) : undefined;
-        if (f && !isLight(f)) throw new Error(`paged save: chunk ${n} changed while the save was paging — retry`);
-      }
-    }
-  }
-
-  // symbol name → index per file, for symbolEdge encoding
-  const symIdx = new Map<string, Map<string, number>>();
-  for (const [id, f] of index.files) {
-    const m = new Map<string, number>();
-    f.symbols.forEach((s, i) => { if (!m.has(s.name)) m.set(s.name, i); });
-    symIdx.set(id, m);
-  }
-
-  const encodeSymRef = (ref: string): SymRef => {
-    const fileRef = refOf.get(ref);
-    if (fileRef !== undefined) return fileRef;
-    const hash = ref.indexOf('#');
-    if (hash > 0) {
-      const fr = refOf.get(ref.slice(0, hash));
-      const si = fr !== undefined ? symIdx.get(ref.slice(0, hash))!.get(ref.slice(hash + 1)) : undefined;
-      if (fr !== undefined && si !== undefined) return [fr, si];
-    }
-    return ref; // unresolvable — keep verbatim
-  };
-
-  // --- core + build chunks (aligned to the file table) ---------------------
-  const writes: Promise<void>[] = [];
-  const fps: Array<[number, number]> = [];
-  const encoded: IndexedFile[] = []; // full files written by this save — the ones a paged save may drop to light
-  for (let n = 0; n < chunkCount; n++) {
-    const start = n * FILES_CHUNK_SIZE;
-    if (reuse.has(n)) {
-      segs[`core-${n}.json.gz`] = prevSegs[`core-${n}.json.gz`];
-      segs[`build-${n}.json.gz`] = prevSegs[`build-${n}.json.gz`];
-      continue;
-    }
-    if (pager) chunkFp[n] = chunkFingerprint(index, paths, n, FILES_CHUNK_SIZE);
-    const core: CoreFile[] = [];
-    const build: BuildFile[] = [];
-    const end = Math.min(start + FILES_CHUNK_SIZE, paths.length);
-    if (stream) {
-      // Streamed build: page this chunk in, let the build finish it (call edges, postings), write it, drop it —
-      // so only one chunk's heavy data is in memory at a time. The build child is the only writer (no keeper
-      // patch can interleave), so awaiting inside the loop is safe here and nowhere else.
-      if (pager) await hydrateChunk(index, pager, n);
-      const full: IndexedFile[] = [];
-      for (let i = start; i < end; i++) if (paths[i]) full.push(index.files.get(paths[i])!);
-      stream.onChunk(full);
-    }
-    for (let i = start; i < end; i++) {
-      if (!paths[i]) { core.push(EMPTY_CORE); build.push(EMPTY_BUILD); continue; }
-      const f = index.files.get(paths[i])!;
-      if (!stream) encoded.push(f);
-      const [c, b] = encodeFile(f);
-      core.push(c);
-      build.push(b);
-    }
-    if (stream) {
-      // Serialize (inside put, synchronously), drop the chunk back to light, THEN wait on gzip and the disk: nothing
-      // of this chunk but its bytes is alive across the await.
-      const written = Promise.all([put(`core-${n}.json.gz`, core, true), put(`build-${n}.json.gz`, build, true)]);
-      core.length = 0;
-      build.length = 0;
-      for (let i = start; i < end; i++) if (paths[i]) index.files.set(paths[i], toLight(index.files.get(paths[i])!));
-      await written;
+      for (const id of append) { refOf.set(id, paths.length); paths.push(id); }
     } else {
-      writes.push(put(`core-${n}.json.gz`, core, true));
-      writes.push(put(`build-${n}.json.gz`, build, true));
+      for (const id of index.files.keys()) {
+        refOf.set(id, paths.length);
+        paths.push(id);
+      }
     }
-  }
-  stream?.afterChunks();
-  for (const id of paths) {
-    const f = id ? index.files.get(id)! : undefined;
-    fps.push(f ? [f.mtimeMs ?? 0, f.sizeBytes ?? 0] : [0, 0]);
-  }
+    const chunkCount = Math.ceil(paths.length / FILES_CHUNK_SIZE);
+    const dbRows = (start: number, end: number, core: CoreFile[], build: BuildFile[]): void => {
+      if (!idb) return;
+      const rows: Array<[number, string, CoreFile, BuildFile, IndexedFile]> = [];
+      for (let i = start; i < end; i++) {
+        if (paths[i]) rows.push([i, paths[i], core[i - start], build[i - start], index.files.get(paths[i])!]);
+      }
+      idb.files(rows);
+    };
 
-  // --- graph (find+gs) ------------------------------------------------------
-  const adj = (m: Map<string, string[]>): number[][] => {
-    const out: number[][] = paths.map(() => []);
-    for (const [k, list] of m) {
-      const r = refOf.get(k);
-      if (r === undefined) continue;
-      out[r] = list.map((t) => refOf.get(t)).filter((x): x is number => x !== undefined);
+    // Paged: a chunk is re-encoded unless every file in it is light AND its light fingerprint equals the one
+    // recorded when it was last written (then it is, by construction, what is on disk). A chunk that must be
+    // re-encoded but still holds light files is paged in first. All paging happens BEFORE the encode below, which
+    // is synchronous, so the encoded segments are one consistent snapshot.
+    const reuse = new Set<number>();
+    const chunkFp: string[] = [];
+    if (pager && !stream) {
+      for (let n = 0; n < chunkCount; n++) {
+        chunkFp[n] = chunkFingerprint(index, paths, n, FILES_CHUNK_SIZE);
+        let anyLight = false, anyFull = false;
+        for (let i = n * FILES_CHUNK_SIZE; i < Math.min((n + 1) * FILES_CHUNK_SIZE, paths.length); i++) {
+          const f = paths[i] ? index.files.get(paths[i]) : undefined;
+          if (!f) continue;
+          if (isLight(f)) anyLight = true; else anyFull = true;
+        }
+        const core = prevSegs[`core-${n}.json.gz`], build = prevSegs[`build-${n}.json.gz`];
+        if (!anyFull && chunkFp[n] === pager.savedFp[n] && core && build && (!idb || idb.inSync)
+          && await exists(join(dir, core.file)) && await exists(join(dir, build.file))) {
+          reuse.add(n);
+        } else if (anyLight) {
+          await hydrateChunk(index, pager, n);
+        }
+      }
     }
-    return out;
-  };
-  const postings: Record<string, number[]> = {};
-  // Sorted: a paged patch updates postings in place, so their Map order differs from a full build's — nothing
-  // reads that order (consumers only `get`), and sorting makes the segment identical either way.
-  for (const tok of [...index.contentTokenPostings.keys()].sort()) {
-    postings[tok] = index.contentTokenPostings.get(tok)!
-      .map((t) => refOf.get(t)).filter((x): x is number => x !== undefined);
-  }
-  writes.push(put('graph.json.gz', {
-    edges: index.edges
-      .filter((e) => refOf.has(e.from) && refOf.has(e.to))
-      .map((e): CoreEdge => [refOf.get(e.from)!, refOf.get(e.to)!, e.type, e.specifier]),
-    out: adj(index.outEdges),
-    in: adj(index.inEdges),
-    postings,
-  }, true));
 
-  // --- callgraph (gs) -------------------------------------------------------
-  writes.push(put('callgraph.json.gz', {
-    symbolEdges: index.symbolEdges.map((e): SlimSymbolEdge => [
+    // The paging above awaited; the keeper serializes patches and saves (IndexManager.exclusive), so nothing can
+    // have moved — but a reused chunk that DID move would silently stale the disk, so check it, synchronously.
+    if (pager) {
+      for (const n of reuse) {
+        if (chunkFingerprint(index, paths, n, FILES_CHUNK_SIZE) !== chunkFp[n]) {
+          throw new Error(`paged save: chunk ${n} changed while the save was paging — retry`);
+        }
+        for (let i = n * FILES_CHUNK_SIZE; i < Math.min((n + 1) * FILES_CHUNK_SIZE, paths.length); i++) {
+          const f = paths[i] ? index.files.get(paths[i]) : undefined;
+          if (f && !isLight(f)) throw new Error(`paged save: chunk ${n} changed while the save was paging — retry`);
+        }
+      }
+    }
+
+    // symbol name → index per file, for symbolEdge encoding
+    const symIdx = new Map<string, Map<string, number>>();
+    for (const [id, f] of index.files) {
+      const m = new Map<string, number>();
+      f.symbols.forEach((s, i) => { if (!m.has(s.name)) m.set(s.name, i); });
+      symIdx.set(id, m);
+    }
+
+    const encodeSymRef = (ref: string): SymRef => {
+      const fileRef = refOf.get(ref);
+      if (fileRef !== undefined) return fileRef;
+      const hash = ref.indexOf('#');
+      if (hash > 0) {
+        const fr = refOf.get(ref.slice(0, hash));
+        const si = fr !== undefined ? symIdx.get(ref.slice(0, hash))!.get(ref.slice(hash + 1)) : undefined;
+        if (fr !== undefined && si !== undefined) return [fr, si];
+      }
+      return ref; // unresolvable — keep verbatim
+    };
+
+    // --- core + build chunks (aligned to the file table) ---------------------
+    const writes: Promise<void>[] = [];
+    const fps: Array<[number, number]> = [];
+    const encoded: IndexedFile[] = []; // full files written by this save — the ones a paged save may drop to light
+    for (let n = 0; n < chunkCount; n++) {
+      const start = n * FILES_CHUNK_SIZE;
+      if (reuse.has(n)) {
+        segs[`core-${n}.json.gz`] = prevSegs[`core-${n}.json.gz`];
+        segs[`build-${n}.json.gz`] = prevSegs[`build-${n}.json.gz`];
+        continue;
+      }
+      if (pager) chunkFp[n] = chunkFingerprint(index, paths, n, FILES_CHUNK_SIZE);
+      const core: CoreFile[] = [];
+      const build: BuildFile[] = [];
+      const end = Math.min(start + FILES_CHUNK_SIZE, paths.length);
+      if (stream) {
+        // Streamed build: page this chunk in, let the build finish it (call edges, postings), write it, drop it —
+        // so only one chunk's heavy data is in memory at a time. The build child is the only writer (no keeper
+        // patch can interleave), so awaiting inside the loop is safe here and nowhere else.
+        if (pager) await hydrateChunk(index, pager, n);
+        const full: IndexedFile[] = [];
+        for (let i = start; i < end; i++) if (paths[i]) full.push(index.files.get(paths[i])!);
+        stream.onChunk(full);
+      }
+      for (let i = start; i < end; i++) {
+        if (!paths[i]) { core.push(EMPTY_CORE); build.push(EMPTY_BUILD); continue; }
+        const f = index.files.get(paths[i])!;
+        if (!stream) encoded.push(f);
+        const [c, b] = encodeFile(f);
+        core.push(c);
+        build.push(b);
+      }
+      dbRows(start, end, core, build);
+      if (stream) {
+        // Serialize (inside put, synchronously), drop the chunk back to light, THEN wait on gzip and the disk: nothing
+        // of this chunk but its bytes is alive across the await.
+        const written = Promise.all([put(`core-${n}.json.gz`, core, true), put(`build-${n}.json.gz`, build, true)]);
+        core.length = 0;
+        build.length = 0;
+        for (let i = start; i < end; i++) if (paths[i]) index.files.set(paths[i], toLight(index.files.get(paths[i])!));
+        await written;
+      } else {
+        writes.push(put(`core-${n}.json.gz`, core, true));
+        writes.push(put(`build-${n}.json.gz`, build, true));
+      }
+    }
+    stream?.afterChunks();
+    for (const id of paths) {
+      const f = id ? index.files.get(id)! : undefined;
+      fps.push(f ? [f.mtimeMs ?? 0, f.sizeBytes ?? 0] : [0, 0]);
+    }
+
+    // --- graph (find+gs) ------------------------------------------------------
+    const adj = (m: Map<string, string[]>): number[][] => {
+      const out: number[][] = paths.map(() => []);
+      for (const [k, list] of m) {
+        const r = refOf.get(k);
+        if (r === undefined) continue;
+        out[r] = list.map((t) => refOf.get(t)).filter((x): x is number => x !== undefined);
+      }
+      return out;
+    };
+    const postings: Record<string, number[]> = {};
+    // Sorted: a paged patch updates postings in place, so their Map order differs from a full build's — nothing
+    // reads that order (consumers only `get`), and sorting makes the segment identical either way.
+    for (const tok of [...index.contentTokenPostings.keys()].sort()) {
+      postings[tok] = index.contentTokenPostings.get(tok)!
+        .map((t) => refOf.get(t)).filter((x): x is number => x !== undefined);
+    }
+    const keptEdges = index.edges.filter((e) => refOf.has(e.from) && refOf.has(e.to));
+    const graphSeg: GraphSeg = {
+      edges: keptEdges.map((e): CoreEdge => [refOf.get(e.from)!, refOf.get(e.to)!, e.type, e.specifier]),
+      out: adj(index.outEdges),
+      in: adj(index.inEdges),
+      postings,
+    };
+    writes.push(put('graph.json.gz', graphSeg, true));
+
+    // --- callgraph (gs) -------------------------------------------------------
+    const symEdges = index.symbolEdges.map((e): SlimSymbolEdge => [
       encodeSymRef(e.from), encodeSymRef(e.to),
       SYMBOL_EDGE_TYPES.indexOf(e.type), e.line ?? 0,
-    ]),
-  }, true));
+    ]);
+    writes.push(put('callgraph.json.gz', { symbolEdges: symEdges }, true));
 
-  // --- keeper-only leftovers + table + fingerprints -------------------------
-  writes.push(put('table.json.gz', { paths }, true));
-  // Plain JSON (no gzip CRC to catch a damaged file) — the loader checks it against the manifest hash.
-  writes.push(put('fingerprints.json', fps, false));
-  // Embedder daemon input (docs/embedder-daemon-design.md §2). NOT in the manifest: the daemon reads
-  // `g<gen>-sketches.jsonl` by name, so it is written fresh every generation.
-  writes.push(writeFile(join(dir, `g${gen}-sketches.jsonl`), sketchesJsonl(index)));
+    // --- keeper-only leftovers + table + fingerprints -------------------------
+    writes.push(put('table.json.gz', { paths }, true));
+    // Plain JSON (no gzip CRC to catch a damaged file) — the loader checks it against the manifest hash.
+    writes.push(put('fingerprints.json', fps, false));
+    // Embedder daemon input (docs/embedder-daemon-design.md §2). NOT in the manifest: the daemon reads
+    // `g<gen>-sketches.jsonl` by name, so it is written fresh every generation.
+    writes.push(writeFile(join(dir, `g${gen}-sketches.jsonl`), sketchesJsonl(index)));
 
-  await Promise.all(writes);
+    await Promise.all(writes);
+  // index.db commits just before meta.json; its gen then names the generation meta.json is about to commit
+  idb?.finish({
+    index, gen, paths, fps, edges: graphSeg.edges, edgeKeys: keptEdges.map((e) => e.from),
+    out: graphSeg.out, inn: graphSeg.in, postingsJson: JSON.stringify(postings),
+    symEdges, symKeys: index.symbolEdges.map((e) => fileOfRef(e.from)),
+  });
 
-  // meta last = commit marker
-  const meta: CacheMeta & { version: string; gen: number; chunk: number; segments: Manifest } = {
-    rootDir: index.rootDir,
-    gitHead: index.gitHead,
-    fileCount: index.files.size,
-    timestamp: index.indexedAt,
-    version: CACHE_VERSION,
-    gen,
-    chunk: FILES_CHUNK_SIZE,
-    segments: segs,
-  };
-  await writeMetaAtomic(dir, meta);
-  cacheSource.set(index, { dir, gen });
-  if (pager) settlePagerAfterSave(index, pager, dir, paths, refOf, segs, chunkFp, encoded);
+    // meta last = commit marker
+    const meta: CacheMeta & { version: string; gen: number; chunk: number; segments: Manifest } = {
+      rootDir: index.rootDir,
+      gitHead: index.gitHead,
+      fileCount: index.files.size,
+      timestamp: index.indexedAt,
+      version: CACHE_VERSION,
+      gen,
+      chunk: FILES_CHUNK_SIZE,
+      segments: segs,
+    };
+    await writeMetaAtomic(dir, meta);
+    cacheSource.set(index, { dir, gen });
+    if (pager) settlePagerAfterSave(index, pager, dir, paths, refOf, segs, chunkFp, encoded);
+  } catch (e) {
+    idb?.abort(); // roll back: the gz save did not commit either (a no-op once the db committed)
+    throw e;
+  }
 
   // Sweep AFTER the commit: drop every generation file that neither this
   // manifest nor the previous one names (sketches: this gen and the previous),
@@ -547,7 +506,6 @@ export async function saveCachedIndex(
 export const cacheSource = new WeakMap<CodebaseIndex, { dir: string; gen?: number }>();
 
 type CacheMetaFile = CacheMeta & { version?: string; gen?: number; chunk?: number; segments?: Manifest };
-interface GraphSeg { edges: CoreEdge[]; out: number[][]; in: number[][]; postings: Record<string, number[]> }
 
 async function readMeta(dir: string): Promise<CacheMetaFile | null> {
   try {
@@ -564,75 +522,6 @@ async function readFingerprints(path: string, h: string): Promise<Array<[number,
   return JSON.parse(raw.toString('utf8')) as Array<[number, number]>;
 }
 
-/** One file from its core tuple (+ build entry for the keeper, + fingerprint). */
-function decodeFile(
-  rel: string, rootAbs: string, c: CoreFile, b: BuildFile | undefined, fp: [number, number] | undefined,
-): IndexedFile {
-  const [language, lineCount, tokenEstimate, importedByCount, transitiveImportedByCount, flags, slimSymbols, contentTokens] = c;
-  const symbols: SymbolNode[] = slimSymbols.map((s, si) => ({
-    id: `${rel}#${s[0]}`,
-    name: s[0], kind: s[1], startLine: s[2], endLine: s[3],
-    isExported: s[4] === 1,
-    calls: b ? b.s[si][0].map(([name, line]): CallSite => ({ name, line })) : [],
-    ...(s[5] !== 0 ? { extendsName: s[5] } : {}),
-    implementsNames: s[6] === 0 ? [] : s[6],
-    ...(b && b.s[si][1] !== 0 ? { annotations: b.s[si][1] as string[] } : {}),
-  }));
-  const file: IndexedFile = {
-    id: rel,
-    path: rootAbs + sep + rel,
-    relativePath: rel,
-    language,
-    exports: b ? b.e : [],
-    hasDefaultExport: (flags & 4) !== 0,
-    imports: b ? b.i : [],
-    hash: b ? b.h : '',
-    lineCount, tokenEstimate, importedByCount, transitiveImportedByCount,
-    isBarrel: (flags & 1) !== 0,
-    isTestFile: (flags & 2) !== 0,
-    symbols,
-    ...(b?.rr !== undefined ? { reexportRatio: b.rr } : {}),
-    ...(b?.pn !== undefined ? { packageName: b.pn } : {}),
-    ...(contentTokens !== 0 ? { contentTokens } : {}),
-    ...(fp?.[0] ? { mtimeMs: fp[0], sizeBytes: fp[1] } : {}),
-  };
-  if (b?.x) Object.assign(file, b.x);
-  return file;
-}
-
-/** The graph segment's maps, by path. Slots holding '' (deleted files) are never referenced. */
-function decodeGraph(paths: string[], graph: GraphSeg): Pick<CodebaseIndex, 'edges' | 'outEdges' | 'inEdges' | 'contentTokenPostings'> {
-  const outEdges = new Map<string, string[]>();
-  const inEdges = new Map<string, string[]>();
-  graph.out.forEach((list, r) => { if (list.length) outEdges.set(paths[r], list.map((t) => paths[t])); });
-  graph.in.forEach((list, r) => { if (list.length) inEdges.set(paths[r], list.map((t) => paths[t])); });
-  const edges: Edge[] = graph.edges.map(([f, t, type, specifier]) => ({
-    from: paths[f], to: paths[t], type, specifier,
-  }));
-  const contentTokenPostings = new Map<string, string[]>();
-  for (const [tok, refs] of Object.entries(graph.postings)) {
-    contentTokenPostings.set(tok, refs.map((r) => paths[r]));
-  }
-  return { edges, outEdges, inEdges, contentTokenPostings };
-}
-
-/** symbolEdges by path. A symbol endpoint's id string is shared across every edge naming it (one string per
- *  symbol, not one per edge end: ~216k edges on JMRI). */
-function decodeSymbolEdges(paths: string[], files: Map<string, IndexedFile>, raw: SlimSymbolEdge[]): SymbolEdge[] {
-  const ids: Array<Array<string | undefined> | undefined> = [];
-  const decodeSymRef = (ref: SymRef): string => {
-    if (typeof ref === 'number') return paths[ref];
-    if (typeof ref === 'string') return ref;
-    const [fr, si] = ref;
-    const row = ids[fr] ?? (ids[fr] = []);
-    return row[si] ?? (row[si] = `${paths[fr]}#${files.get(paths[fr])!.symbols[si].name}`);
-  };
-  return raw.map(([f, t, ty, line]) => ({
-    from: decodeSymRef(f), to: decodeSymRef(t),
-    type: SYMBOL_EDGE_TYPES[ty],
-    ...(line !== 0 ? { line } : {}),
-  }));
-}
 
 export async function loadCachedIndex(
   rootDir: string,
