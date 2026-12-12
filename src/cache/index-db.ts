@@ -424,10 +424,11 @@ export async function indexDbWriter(dir: string, prevGen: number | undefined): P
 // ---------------------------------------------------------------------------
 
 /** The open read transaction behind a lazy index (one save's snapshot), for helpers that query it directly. */
-interface LazyHandle { db: NativeDb; slotOf: Map<string, number>; paths: string[]; closed: boolean }
+interface LazyHandle { db: NativeDb; slotOf: Map<string, number>; paths: string[]; closed: boolean; prefetch(ids: string[]): void; warm(): void }
 const lazyHandles = new WeakMap<CodebaseIndex, LazyHandle>();
 
-const FILE_COLS = 'slot, path, language, line_count, token_estimate, imported_by, transitive, flags, sym, ct';
+// no `ct`: contentTokens is read per file on first access (a candidate row would otherwise carry it for nothing)
+const FILE_COLS = 'slot, path, language, line_count, token_estimate, imported_by, transitive, flags, sym, ct IS NOT NULL';
 
 /**
  * A read-only CodebaseIndex over `index.db` that equals `loadCachedIndex(…, profile)` for every read the readers do,
@@ -450,10 +451,9 @@ export async function openIndexDbLazy(dir: string, profile: 'find' | 'gs'): Prom
       paths[slot as number] = path as string;
       slotOf.set(path as string, slot as number);
     }
-    const h: LazyHandle = { db, slotOf, paths, closed: false };
 
     const makeFile = (r: Val[]): IndexedFile => {
-      const [, path, lang, lines, tokens, imp, trans, flags, sym, ct] = r;
+      const [slot, path, lang, lines, tokens, imp, trans, flags, sym, hasCt] = r;
       const rel = path as string;
       const core = (): CoreFile => [lang, lines, tokens, imp, trans, flags, JSON.parse(sym as string), 0] as CoreFile;
       // decodeFile without build data or fingerprint = what the gz 'find'/'gs' profiles decode
@@ -462,10 +462,10 @@ export async function openIndexDbLazy(dir: string, profile: 'find' | 'gs'): Prom
         configurable: true, enumerable: true,
         get() { const v = decodeFile(rel, rootDir, core(), undefined, undefined).symbols; Object.defineProperty(f, 'symbols', { value: v, writable: true, enumerable: true, configurable: true }); return v; },
       });
-      if (ct !== null) {
+      if (hasCt) {
         Object.defineProperty(f, 'contentTokens', {
           configurable: true, enumerable: true,
-          get() { const v = JSON.parse(ct as string) as Record<string, number>; Object.defineProperty(f, 'contentTokens', { value: v, writable: true, enumerable: true, configurable: true }); return v; },
+          get() { const v = JSON.parse(db.query('SELECT ct FROM files WHERE slot = ?', [slot])[0][0] as string) as Record<string, number>; Object.defineProperty(f, 'contentTokens', { value: v, writable: true, enumerable: true, configurable: true }); return v; },
         });
       }
       return f;
@@ -484,6 +484,15 @@ export async function openIndexDbLazy(dir: string, profile: 'find' | 'gs'): Prom
         const f = makeFile(row);
         this.cache.set(id, f);
         return f;
+      }
+      /** Read the rows of `ids` not read yet in ONE query (find's ranked candidates: thousands of get()s otherwise). */
+      prefetch(ids: string[]): void {
+        const want: number[] = [];
+        for (const id of ids) { const s = slotOf.get(id); if (s !== undefined && !this.cache.has(id)) want.push(s); }
+        if (!want.length) return;
+        for (const row of db.query(`SELECT ${FILE_COLS} FROM files WHERE slot IN (SELECT value FROM json_each(?))`, [JSON.stringify(want)])) {
+          this.cache.set(row[1] as string, makeFile(row));
+        }
       }
       override has(id: string): boolean { return slotOf.has(id); }
       override get size(): number { return slotOf.size; }
@@ -572,6 +581,8 @@ export async function openIndexDbLazy(dir: string, profile: 'find' | 'gs'): Prom
     }
 
     const files = new LazyFiles();
+    const postings = new LazyPostings();
+    const h: LazyHandle = { db, slotOf, paths, closed: false, prefetch: (ids) => files.prefetch(ids), warm: () => { postings.has(''); } };
     const index = {
       rootDir,
       indexedAt: meta.timestamp as number,
@@ -579,7 +590,7 @@ export async function openIndexDbLazy(dir: string, profile: 'find' | 'gs'): Prom
       files,
       outEdges: new LazyAdj(0),
       inEdges: new LazyAdj(1),
-      contentTokenPostings: new LazyPostings(),
+      contentTokenPostings: postings,
       profile,
     } as unknown as CodebaseIndex;
     let edges: CodebaseIndex['edges'] | null = null;
@@ -611,6 +622,19 @@ export function importEdgesFrom(index: CodebaseIndex, rel: string): CodebaseInde
   if (slot === undefined) return [];
   return h.db.query('SELECT to_slot, type, specifier FROM edges WHERE from_slot = ? ORDER BY run, pos', [slot])
     .map(([t, type, specifier]) => ({ from: rel, to: h.paths[t as number], type: type as CodebaseIndex['edges'][number]['type'], specifier: specifier as string }));
+}
+
+/** Read many files' rows of a lazy index in one query (no-op for any other index). */
+export function prefetchFiles(index: CodebaseIndex, ids: string[]): void {
+  const h = lazyHandles.get(index);
+  if (h && !h.closed) h.prefetch(ids);
+}
+
+/** Work a lazy index can do up front while the caller waits on something else (find: while Rust ranks). Exact, not a
+ *  guess: only data every find page reads anyway (the postings). No-op for any other index. */
+export function warmLazyIndex(index: CodebaseIndex): void {
+  const h = lazyHandles.get(index);
+  if (h && !h.closed) h.warm();
 }
 
 /** End a lazy index's read transaction (a long-lived reader must, so the keeper's checkpoints are not starved). */
