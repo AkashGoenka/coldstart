@@ -70,7 +70,13 @@ for (const f of queries.gs) {
 for (const { file, symbol } of queries.sym) {
   out[`gs-symbol:${file}#${symbol}`] = page({ file_path: file, symbol });
   out[`gs-match:${file}#${symbol}`] = page({ file_path: file, match: symbol });
+  // derived from the same queries (no queries.json change): regex / OR match, a match no symbol has, a path suffix
+  out[`gs-regex:${file}#${symbol}`] = page({ file_path: file, match: `/^${symbol.slice(0, 3)}/` });
+  out[`gs-or:${file}#${symbol}`] = page({ file_path: file, match: `${symbol}|${file.split('/').pop().split('.')[0]}`, view: 'importers' });
+  out[`gs-miss:${file}#${symbol}`] = page({ file_path: file, match: 'zqxj_nothing_here' });
+  out[`gs-suffix:${file}`] = page({ file_path: file.split('/').slice(-2).join('/') });
 }
+out['gs-notfound'] = page({ file_path: 'no/such/file_zqxj.ts' });
 writeFileSync(outPath, JSON.stringify(out, null, 1));
 console.log(`${Object.keys(out).length} pages in ${Math.round(performance.now() - t0)} ms → ${outPath}`);
 process.exit(0);

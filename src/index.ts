@@ -898,7 +898,7 @@ function makeCacheReader(
     if (!cached || (m > 0 && m > lastMtimeMs)) {
       // 'gs' profile: everything the MCP tools (find/gs/kb_search) read, without
       // the keeper-only build segment. The keeper is the only 'full' loader.
-      const fresh = await loadCachedIndex(finalRoot, cacheDir, 'gs');
+      const fresh = await loadCachedIndex(finalRoot, cacheDir, 'gs', false);
       if (fresh) {
         cached = fresh;
         lastMtimeMs = m;
@@ -910,7 +910,7 @@ function makeCacheReader(
           (msg) => log(quiet, msg));
         if (wait === 'ready') {
           for (let attempt = 0; attempt < 3 && !cached; attempt++) {
-            cached = await loadCachedIndex(finalRoot, cacheDir, 'gs');
+            cached = await loadCachedIndex(finalRoot, cacheDir, 'gs', false);
             if (!cached) await new Promise((r) => setTimeout(r, 500));
           }
         }

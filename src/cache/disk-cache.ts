@@ -526,10 +526,13 @@ export async function loadCachedIndex(
   rootDir: string,
   baseCacheDir?: string,
   profile: LoadProfile = 'full',
+  /** false: decode the gz segments even for find/gs. A lazy index holds a read transaction until closeLazyIndex, so a
+   *  long-lived reader (the MCP server) must not hold one open between calls. */
+  lazy = true,
 ): Promise<CodebaseIndex | null> {
   const dir = getCacheDir(rootDir, baseCacheDir);
-  // find reads index.db lazily (only the rows a page touches); gz stays the fallback until the keeper moves over
-  if (profile === 'find') {
+  // find/gs read index.db lazily (only the rows a page touches); gz stays the fallback until the keeper moves over
+  if (lazy && (profile === 'find' || profile === 'gs')) {
     const lazy = await openIndexDbLazy(dir, profile);
     if (lazy) {
       cacheSource.set(lazy.index, { dir, gen: lazy.gen });

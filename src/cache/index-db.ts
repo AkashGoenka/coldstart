@@ -22,7 +22,7 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { CACHE_VERSION } from '../constants.js';
-import type { CodebaseIndex, IndexedFile } from '../types.js';
+import type { CodebaseIndex, IndexedFile, SymbolEdge } from '../types.js';
 import {
   decodeFile, decodeGraph, decodeSymbolEdges,
   type CoreFile, type BuildFile, type CoreEdge, type SlimSymbolEdge, type SymRef, type GraphSeg,
@@ -424,7 +424,12 @@ export async function indexDbWriter(dir: string, prevGen: number | undefined): P
 // ---------------------------------------------------------------------------
 
 /** The open read transaction behind a lazy index (one save's snapshot), for helpers that query it directly. */
-interface LazyHandle { db: NativeDb; slotOf: Map<string, number>; paths: string[]; closed: boolean; prefetch(ids: string[]): void; warm(): void }
+interface LazyHandle {
+  db: NativeDb; slotOf: Map<string, number>; paths: string[]; closed: boolean;
+  files: Map<string, IndexedFile>; prefetch(ids: string[]): void; warm(): void;
+  /** No indexed path contains '#', so every symbol id `path#name` names its file unambiguously (computed on first use). */
+  hashFree?: boolean;
+}
 const lazyHandles = new WeakMap<CodebaseIndex, LazyHandle>();
 
 // no `ct`: contentTokens is read per file on first access (a candidate row would otherwise carry it for nothing)
@@ -582,7 +587,7 @@ export async function openIndexDbLazy(dir: string, profile: 'find' | 'gs'): Prom
 
     const files = new LazyFiles();
     const postings = new LazyPostings();
-    const h: LazyHandle = { db, slotOf, paths, closed: false, prefetch: (ids) => files.prefetch(ids), warm: () => { postings.has(''); } };
+    const h: LazyHandle = { db, slotOf, paths, closed: false, files, prefetch: (ids) => files.prefetch(ids), warm: () => { postings.has(''); } };
     const index = {
       rootDir,
       indexedAt: meta.timestamp as number,
@@ -622,6 +627,68 @@ export function importEdgesFrom(index: CodebaseIndex, rel: string): CodebaseInde
   if (slot === undefined) return [];
   return h.db.query('SELECT to_slot, type, specifier FROM edges WHERE from_slot = ? ORDER BY run, pos', [slot])
     .map(([t, type, specifier]) => ({ from: rel, to: h.paths[t as number], type: type as CodebaseIndex['edges'][number]['type'], specifier: specifier as string }));
+}
+
+const CALL_COLS = 'from_slot, from_si, from_raw, to_slot, to_si, to_raw, line';
+
+/**
+ * The `calls` symbol edges INTO one file's symbols (`into`) or OUT OF them (`from`), in index order — what scanning
+ * `index.symbolEdges` for `to` / `from` among that file's symbol ids yields — read by slot instead of decoding all
+ * ~216k JMRI edges. Null for any other index, or when some indexed path contains '#': only without one does every id
+ * `path#name` split at its first '#', which is how the save encoded it, so that the edges naming file F's symbols are
+ * EXACTLY the rows with slot F and a symbol index (an unresolvable endpoint is kept raw, and is never one of F's ids).
+ */
+export function lazyCallEdges(index: CodebaseIndex): { into(fileId: string): SymbolEdge[]; from(fileId: string): SymbolEdge[] } | null {
+  const h = lazyHandles.get(index);
+  if (!h || h.closed) return null;
+  h.hashFree ??= !h.paths.some((p) => p.includes('#'));
+  if (!h.hashFree) return null;
+  const { db, slotOf, paths, files } = h;
+  const ref = (slot: Val, si: Val, raw: Val): string => {
+    if (raw !== null) return raw as string;
+    const p = paths[slot as number];
+    return si === null ? p : `${p}#${files.get(p)!.symbols[si as number].name}`;
+  };
+  const read = (col: 'to' | 'from', fileId: string): SymbolEdge[] => {
+    const slot = slotOf.get(fileId);
+    if (slot === undefined) return [];
+    const rows = db.query(`SELECT ${CALL_COLS} FROM call_edges WHERE ${col}_slot = ? AND ${col}_si IS NOT NULL AND type = 0 ORDER BY run, pos`, [slot]);
+    // the other ends' files, in one query (their symbols name the endpoints)
+    const other = col === 'to' ? 0 : 3;
+    h.prefetch([...new Set(rows.filter((r) => r[other] !== null).map((r) => paths[r[other] as number]))]);
+    return rows.map(([fs, fsi, fr, ts, tsi, tr, line]) => ({
+      from: ref(fs, fsi, fr), to: ref(ts, tsi, tr), type: 'calls',
+      ...(line !== 0 ? { line: line as number } : {}),
+    }));
+  };
+  return { into: (id) => read('to', id), from: (id) => read('from', id) };
+}
+
+/**
+ * Every file's content tokens, in index order, skipping files without any — `for (const [id, f] of index.files)` over
+ * `f.contentTokens` in one query instead of one per file. Null for any other index.
+ *
+ * `substrings` (lowercase): the caller only wants files with a token containing one of them, so a row whose JSON text
+ * contains none is skipped unparsed (parsing is ~170 of ~190 ms on JMRI's 16k rows). Exact: a key sits verbatim in
+ * the JSON text unless JSON escaped it, and lowercasing is per character for ASCII — so the check runs only on
+ * printable-ASCII rows with no backslash (all of them: tokens are ASCII identifiers by their shape gate); any other
+ * row is parsed as before. Rows skipped this way are files the caller would have skipped.
+ */
+export function lazyContentTokens(index: CodebaseIndex, substrings?: string[]): Iterable<[string, Record<string, number>]> | null {
+  const h = lazyHandles.get(index);
+  if (!h || h.closed) return null;
+  const { db, paths } = h;
+  const plain = /^[\x20-\x5b\x5d-\x7e]*$/; // printable ASCII minus backslash
+  return (function* () {
+    for (const [slot, ct] of db.query('SELECT slot, ct FROM files WHERE ct IS NOT NULL ORDER BY slot')) {
+      const raw = ct as string;
+      if (substrings && plain.test(raw)) {
+        const lower = raw.toLowerCase();
+        if (!substrings.some((s) => lower.includes(s))) continue;
+      }
+      yield [paths[slot as number], JSON.parse(raw) as Record<string, number>];
+    }
+  })();
 }
 
 /** Read many files' rows of a lazy index in one query (no-op for any other index). */

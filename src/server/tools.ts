@@ -8,6 +8,7 @@ import {
   type RelatedFile,
 } from '../indexer/content-tokens.js';
 import { buildRichPage } from './find.js';
+import { importEdgesFrom, lazyCallEdges, lazyContentTokens } from '../cache/index-db.js';
 import {
   coChangePartnersFor,
   type CoChangeIndex,
@@ -41,18 +42,12 @@ function buildCallersForFile(
   // exportedSymbolId → caller fileId → [caller info]
   const callsTo = new Map<string, Map<string, { symbolName: string; line?: number }[]>>();
 
-  // symInfo for resolving symbolIds → fileId+name. Build lazily on first hit.
-  let symInfo: Map<string, { name: string; file: string; kind: string }> | null = null;
-  function info() {
-    if (!symInfo) symInfo = buildSymbolInfoMap(index);
-    return symInfo;
-  }
-
-  for (const edge of index.symbolEdges) {
+  const symInfo = symbolLookup(index);
+  for (const edge of lazyCallEdges(index)?.into(fileId) ?? index.symbolEdges) {
     if (edge.type !== 'calls') continue;
     if (!exportedIds.has(edge.to)) continue;
 
-    const fromInfo = info().get(edge.from);
+    const fromInfo = symInfo(edge.from);
     // Skip self-references inside the target file (unless asked for) and recursion
     if (edge.from === edge.to) continue;
     if (!opts.includeSameFile && fromInfo?.file === file.relativePath) continue;
@@ -313,8 +308,7 @@ export function handleGetStructure(
   let totalImportCount = 0;
   if (wantImports) {
     const internalImports = [...new Set(
-      index.edges
-        .filter(e => e.from === fileId)
+      importEdgesFrom(index, fileId)
         .map(e => index.files.get(e.to)?.relativePath)
         .filter((p): p is string => !!p)
     )];
@@ -357,10 +351,10 @@ export function handleGetStructure(
     // the section is omitted, never rendered as a misleading "0".
     if (matchPredicate) {
       const alreadyShown = new Set(importersShown);
-      for (const [p, f] of index.files) {
+      const allTokens = lazyContentTokens(index, matchPredicate.substrings)
+        ?? (function* () { for (const [p, f] of index.files) if (f.contentTokens) yield [p, f.contentTokens] as const; })();
+      for (const [p, toks] of allTokens) {
         if (p === fileId || alreadyShown.has(p)) continue;
-        const toks = f.contentTokens;
-        if (!toks) continue;
         for (const k of Object.keys(toks)) {
           if (matchPredicate(k)) { bodyRefImporters.push(p); break; }
         }
@@ -888,21 +882,18 @@ function renderSymbolSlice(
     callersByName.set(entry.exportedSymbol, entry.callers);
   }
   // Callee pointers: resolve this symbol's outgoing calls edges → target location.
-  const symInfo = buildSymbolInfoMap(index);
-  const locById = new Map<string, { rel: string; start: number; end: number }>();
-  for (const f of index.files.values()) {
-    for (const s of f.symbols) locById.set(s.id, { rel: f.relativePath, start: s.startLine, end: s.endLine });
-  }
+  const symInfo = symbolLookup(index);
+  const outgoing = lazyCallEdges(index)?.from(fileId) ?? index.symbolEdges;
   const calleesOf = (symId: string): string[] => {
     const seen = new Set<string>();
     const out: string[] = [];
-    for (const edge of index.symbolEdges) {
+    for (const edge of outgoing) {
       if (edge.type !== 'calls' || edge.from !== symId) continue;
       if (seen.has(edge.to)) continue;
       seen.add(edge.to);
-      const meta = symInfo.get(edge.to);
+      const meta = symInfo(edge.to);
       if (!meta) continue;
-      const loc = locById.get(edge.to);
+      const loc = meta.loc;
       // Same-file callees drop the path (the page header already names the file).
       out.push(loc
         ? (loc.rel === file.relativePath
@@ -974,7 +965,10 @@ function buildAllImporters(fileId: string, index: CodebaseIndex): string[] {
 // Compile a `match` filter for GS. Wrapped in `/.../` → regex; `a|b` →
 // OR of case-insensitive substrings; otherwise case-insensitive substring.
 // Returns null when no filter is requested or the spec is empty.
-function compileMatchPredicate(spec: string | undefined): ((s: string) => boolean) | null {
+/** A gs `match` filter. `substrings` (non-regex forms only): the lowercase strings one of which a matching string
+ *  must contain — lets a caller skip text that contains none of them without splitting it into candidates. */
+type MatchPredicate = ((s: string) => boolean) & { substrings?: string[] };
+function compileMatchPredicate(spec: string | undefined): MatchPredicate | null {
   if (!spec) return null;
   const trimmed = spec.trim();
   if (!trimmed) return null;
@@ -993,28 +987,55 @@ function compileMatchPredicate(spec: string | undefined): ((s: string) => boolea
       .map(s => s.trim().toLowerCase())
       .filter(s => s.length > 0);
     if (alternatives.length > 1) {
-      return (s) => {
+      return Object.assign((s: string) => {
         const lower = s.toLowerCase();
         return alternatives.some(a => lower.includes(a));
-      };
+      }, { substrings: alternatives });
     }
   }
   const lower = trimmed.toLowerCase();
-  return (s) => s.toLowerCase().includes(lower);
+  return Object.assign((s: string) => s.toLowerCase().includes(lower), { substrings: [lower] });
 }
 
 
 // ============================================================================
-// Helper: build a flat map of symbolId → { name, file, kind }
+// Helper: symbolId → { name, file, loc }, one id at a time
 // ============================================================================
-function buildSymbolInfoMap(index: CodebaseIndex): Map<string, { name: string; file: string; kind: string }> {
-  const map = new Map<string, { name: string; file: string; kind: string }>();
-  for (const file of index.files.values()) {
-    for (const sym of file.symbols) {
-      map.set(sym.id, { name: sym.name, file: file.relativePath, kind: sym.kind });
+type SymInfo = { name: string; file: string; loc: { rel: string; start: number; end: number } };
+/**
+ * What a map over every file's symbols (`map.set(sym.id, …)`, files in index order, last write wins) would answer for
+ * an id, without walking every file (a lazy index would read all of them): a symbol id is `${fileId}#${name}`, so its
+ * file is the id up to one of its '#'s. Several candidate files (only possible when paths contain '#') → the one
+ * latest in index order, as the map's last write.
+ */
+function symbolLookup(index: CodebaseIndex): (id: string) => SymInfo | undefined {
+  const perFile = new Map<string, Map<string, SymInfo>>();
+  const ofFile = (fid: string): Map<string, SymInfo> | undefined => {
+    let m = perFile.get(fid);
+    if (!m) {
+      const f = index.files.get(fid);
+      if (!f) return undefined;
+      m = new Map();
+      for (const s of f.symbols) m.set(s.id, { name: s.name, file: f.relativePath, loc: { rel: f.relativePath, start: s.startLine, end: s.endLine } });
+      perFile.set(fid, m);
     }
-  }
-  return map;
+    return m;
+  };
+  let order: Map<string, number> | null = null;
+  return (id) => {
+    let hit: SymInfo | undefined, hitFile = '';
+    for (let k = id.indexOf('#'); k > 0; k = id.indexOf('#', k + 1)) {
+      const fid = id.slice(0, k);
+      const s = ofFile(fid)?.get(id);
+      if (!s) continue;
+      if (hit) {
+        order ??= new Map([...index.files.keys()].map((key, i) => [key, i]));
+        if (order.get(fid)! < order.get(hitFile)!) continue;
+      }
+      hit = s; hitFile = fid;
+    }
+    return hit;
+  };
 }
 
 // ============================================================================
@@ -1033,10 +1054,10 @@ function findFileByPath(
     return [normalized, index.files.get(normalized)!];
   }
 
-  // Suffix match
-  for (const [id, file] of index.files) {
+  // Suffix match (over the keys: a lazy index reads only the file it returns)
+  for (const id of index.files.keys()) {
     if (id.endsWith(normalized) || id.includes(normalized)) {
-      return [id, file];
+      return [id, index.files.get(id)!];
     }
   }
 

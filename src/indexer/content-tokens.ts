@@ -497,11 +497,13 @@ export function deriveNameEchoFiles(
     const norm = term.toLowerCase().replace(/[_\-\s]/g, '');
     if (norm.length < MIN_TOKEN_LENGTH) continue;
     const hits: string[] = [];
-    for (const file of index.files.values()) {
-      if (file.isTestFile || file.isBarrel) continue;
-      const base = file.id.split('/').pop() ?? '';
+    // over the keys (= file ids), reading a file only when its name matches: a lazy index would read every row
+    for (const id of index.files.keys()) {
+      const base = id.split('/').pop() ?? '';
       const baseNorm = base.toLowerCase().replace(/\.[a-z0-9]+$/, '').replace(/[_\-.]/g, '');
       if (!baseNorm.includes(norm)) continue;
+      const file = index.files.get(id)!;
+      if (file.isTestFile || file.isBarrel) continue;
       hits.push(file.id);
       if (hits.length > NAME_ECHO_MAX_FILES_PER_TERM) break;
     }
