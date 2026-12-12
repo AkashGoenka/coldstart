@@ -7,6 +7,7 @@ import { buildIndex } from '../src/index.js';
 import { saveCachedIndex, loadCachedIndex, getCacheDir } from '../src/cache/disk-cache.js';
 import { rankFiles } from '../src/server/find.js';
 import { nativeRank, prestartRank } from '../src/server/native-rank.js';
+import { loadDb, INDEX_DB } from '../src/cache/index-db.js';
 import type { CodebaseIndex } from '../src/types.js';
 
 /**
@@ -103,13 +104,16 @@ describe('find ranking (Rust)', () => {
   it('a cache version mismatch is an error, not a misread', async () => {
     const root = path.join(tmp, 'fixture');
     const cacheDir = getCacheDir(root, path.join(tmp, 'cache-fixture'));
-    const metaPath = path.join(cacheDir, 'meta.json');
-    const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-    fs.writeFileSync(metaPath, JSON.stringify({ ...meta, version: '0.0.0' }));
+    // the ranker reads index.db (src/cache/index-db.ts): fake an old format in its meta table
+    const Db = await loadDb();
+    const db = new Db(path.join(cacheDir, INDEX_DB));
+    const [[orig]] = db.query("SELECT v FROM meta WHERE k = 'version'");
+    db.exec(`UPDATE meta SET v = '"0.0.0"' WHERE k = 'version'`);
     try {
       await expect(nativeRank(root, cacheDir, 'frobnicate')).rejects.toThrow(/cache version/);
     } finally {
-      fs.writeFileSync(metaPath, JSON.stringify(meta));
+      db.query('UPDATE meta SET v = ? WHERE k = \'version\'', [orig]);
+      db.close();
     }
   });
 });

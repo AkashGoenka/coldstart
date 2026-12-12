@@ -10,6 +10,7 @@ import * as os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { buildIndex, streamBuildAndSave } from '../src/index.js';
 import { saveCachedIndex, loadCachedIndex, loadCachedIndexPaged, getCacheDir, setChunkSizeForTests } from '../src/cache/disk-cache.js';
+import { loadIndexDb } from '../src/cache/index-db.js';
 import type { CodebaseIndex } from '../src/types.js';
 
 const FIXTURES = ['typescript', 'java', 'cpp', 'python', 'rails-mini', 'csharp-partials', 'laravel-mini'];
@@ -52,6 +53,9 @@ describe('streamed build = buildIndex + saveCachedIndex', () => {
       const want = canon(await loadCachedIndex(root, fullBase, 'full'));
       expect(want.files.length).toBeGreaterThan(3); // several 3-file chunks
       expect(canon(await loadCachedIndex(root, streamBase, 'full'))).toEqual(want);
+      // the streamed save writes index.db chunk by chunk: same decode as the in-memory build's db and its gz cache
+      expect(canon((await loadIndexDb(getCacheDir(root, streamBase)))!)).toEqual(want);
+      expect(canon((await loadIndexDb(getCacheDir(root, fullBase)))!)).toEqual(want);
       // The keeper's paged load of a streamed cache works too.
       expect(canon(await loadCachedIndexPaged(root, streamBase))).toEqual(canon(await loadCachedIndexPaged(root, fullBase)));
       // No spill left behind.
