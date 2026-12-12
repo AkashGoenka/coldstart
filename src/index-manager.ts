@@ -19,6 +19,11 @@ import { notifySketchesSaved } from './embedder/notify.js';
 import { updateKeeperState, appendRepairLog } from './keeper-state.js';
 import { patchThreshold } from './constants.js';
 import { daemonDir } from './daemon-lock.js';
+import { resetParsers } from './indexer/extractors/parser-factory.js';
+
+/** The keeper drops the tree-sitter runtime + grammars (~32 MB on JMRI) after this long without a patch; the next
+ *  patch reloads them (~70 ms on JMRI, measured 2026-12-10). Edits come in bursts, so this rarely costs anything. */
+const PARSER_IDLE_UNLOAD_MS = 5 * 60_000;
 
 export type RebuildFn = () => Promise<CodebaseIndex>;
 
@@ -97,6 +102,28 @@ export class IndexManager {
     // Seed the co-change sidecar. Independent of the notes index and of the
     // cache save — a repo with no notebook still gets it.
     void this.refreshCoChange();
+
+    // A startup reconcile patch may already have loaded the parsers.
+    this.armParserUnload();
+  }
+
+  /** (Re)start the idle countdown after which the parsers are unloaded. Runs through `exclusive`, so it can never
+   *  land in the middle of a patch's parse. */
+  private parserIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  private armParserUnload(): void {
+    if (this.parserIdleTimer) clearTimeout(this.parserIdleTimer);
+    this.parserIdleTimer = setTimeout(() => {
+      this.parserIdleTimer = null;
+      void this.exclusive(async () => {
+        resetParsers();
+        // The runtime's wasm memory is external to the JS heap and only goes back once a GC runs, and an idle
+        // keeper allocates nothing, so none would (JMRI: 191 MB footprint before and after an unload without this).
+        // The keeper is spawned with --expose-gc (src/keeper.ts); elsewhere gc is absent and this is a no-op.
+        (globalThis as { gc?: () => void }).gc?.();
+        this.log('[coldstart] Parsers unloaded (idle)');
+      });
+    }, PARSER_IDLE_UNLOAD_MS);
+    this.parserIdleTimer.unref?.();
   }
 
   /** Stop watching (called on process exit). */
@@ -109,6 +136,7 @@ export class IndexManager {
     this.stopHeadWatcherFn = null;
     if (this.pendingCacheSave) clearTimeout(this.pendingCacheSave);
     if (this.rebuildRetryTimer) clearTimeout(this.rebuildRetryTimer);
+    if (this.parserIdleTimer) clearTimeout(this.parserIdleTimer);
   }
 
   // ---------------------------------------------------------------------------
@@ -272,8 +300,25 @@ export class IndexManager {
     }
   }
 
-  private async handleBatch(batch: Set<string>): Promise<void> {
-    if (batch.size === 0) return;
+  /**
+   * Patches, rebuilds and saves of the index run one at a time. A save that overlapped a patch used to be
+   * harmless (the next save caught up); with the keeper's paged index it is not: a save drops every file it
+   * encoded back to light, so a patch still holding one of those files would lose its later edits. Work queued
+   * here never awaits other queued work (a follow-up batch is `void`-queued), so this cannot deadlock.
+   */
+  private chain: Promise<unknown> = Promise.resolve();
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.chain.then(fn, fn);
+    this.chain = run.catch(() => { /* surfaced to the caller */ });
+    return run;
+  }
+
+  private handleBatch(batch: Set<string>): Promise<void> {
+    if (batch.size === 0) return Promise.resolve();
+    return this.exclusive(() => this.handleBatchLocked(batch));
+  }
+
+  private async handleBatchLocked(batch: Set<string>): Promise<void> {
 
     if (this.rebuilding) {
       // Collect changes that arrive mid-rebuild. They are processed as a
@@ -295,20 +340,21 @@ export class IndexManager {
         if (problems.length > 0) {
           this.log(`[coldstart] INVARIANT VIOLATION after patch — rebuilding. ${problems.join(' | ')}`);
           void this.report('invariant-violation', problems.join(' | '));
-          await this.triggerRebuild();
+          await this.rebuildLocked();
           return;
         }
         this.log('[coldstart] Incremental patch done');
+        this.armParserUnload();
         void this.stamp({ inProgress: null, lastPatch: { at: Date.now(), detail: `${batch.size} file(s)` } });
         this.scheduleCacheSave();
       } catch (err) {
         this.log(`[coldstart] Patch failed (${err}) — falling back to full rebuild`);
         void this.report('patch-failed', String(err));
-        await this.triggerRebuild();
+        await this.rebuildLocked();
       }
     } else {
       this.log(`[coldstart] ${batch.size} files changed (> ${threshold}) — triggering full rebuild`);
-      await this.triggerRebuild();
+      await this.rebuildLocked();
     }
   }
 
@@ -392,7 +438,11 @@ export class IndexManager {
     await appendRepairLog(this.activeIndex.rootDir, event, detail, this.cacheDir);
   }
 
-  private async triggerRebuild(): Promise<void> {
+  private triggerRebuild(): Promise<void> {
+    return this.exclusive(() => this.rebuildLocked());
+  }
+
+  private async rebuildLocked(): Promise<void> {
     if (this.rebuilding) return;
     this.rebuilding = true;
     // Published BEFORE the work, not after: the whole point is that a reader
@@ -490,7 +540,7 @@ export class IndexManager {
       // Refresh the stored head at save time: watcher patches track file
       // content but a checkout also moves HEAD, and a save stamped with the
       // old head makes every reader burn the full HEAD-drift wait forever.
-      getGitHead(this.activeIndex.rootDir)
+      void this.exclusive(() => getGitHead(this.activeIndex.rootDir)
         .then((head) => {
           if (head) this.activeIndex.gitHead = head;
           // A commit landed (or a branch moved) → history changed → re-pair.
@@ -502,7 +552,7 @@ export class IndexManager {
         .then(() => this.stamp({ lastSave: { at: Date.now(), detail: `${this.activeIndex.files.size} files` } }))
         .then(() => this.auditFingerprints())
         .catch(err => this.log(`[coldstart] Cache write failed: ${err}`))
-        .finally(() => { this.savingCache = false; });
+        .finally(() => { this.savingCache = false; }));
       // Code changed → anchored files' symbols and absence-search results may
       // have too; re-stamp the KB notes index alongside the cache save.
       void this.refreshKbNotesIndex();

@@ -1,0 +1,116 @@
+// The keeper's paged index (src/cache/light.ts, B2): the same edits applied to a FULL index (every reader, every
+// in-process build) and to a PAGED one (the keeper) must leave caches that decode identically — files, edges,
+// symbol edges, postings membership, fingerprints — on every language family whose patch steps read other files
+// (Java packages, C++ header→definition, Rails/Laravel/C# synthetic edges, Python). Chunks of 3 files so a dozen-
+// file fixture spans several chunks: reuse, paging, empty slots and appends all happen.
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as os from 'node:os';
+import * as zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+import { buildIndex } from '../src/index.js';
+import {
+  saveCachedIndex, loadCachedIndex, loadCachedIndexPaged, getCacheDir, setChunkSizeForTests,
+} from '../src/cache/disk-cache.js';
+import { isLight, LightAccessError } from '../src/cache/light.js';
+import { patchIndex } from '../src/indexer/patch.js';
+import { lintIndexInvariants } from '../src/indexer/invariants.js';
+import { nativeRank } from '../src/server/native-rank.js';
+import type { CodebaseIndex } from '../src/types.js';
+
+const FIXTURES = ['typescript', 'java', 'cpp', 'python', 'rails-mini', 'csharp-partials', 'laravel-mini'];
+// fileURLToPath, not URL.pathname: on Windows .pathname is '/D:/a/…' and path.join makes it 'D:\\D:\\a\\…'.
+const fixturesDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixtures');
+
+const dump = (ix: CodebaseIndex | null): string => {
+  if (!ix) throw new Error('cache did not load');
+  return JSON.stringify(
+    { ...ix, indexedAt: 0, contentTokenPostings: [...ix.contentTokenPostings].sort((a, b) => (a[0] < b[0] ? -1 : 1)) },
+    (_k, v) => (v instanceof Map ? [...v] : v),
+  );
+};
+const table = (root: string, base: string): string[] => {
+  const dir = getCacheDir(root, base);
+  const meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')) as { segments: Record<string, { file: string }> };
+  return (JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(dir, meta.segments['table.json.gz'].file))).toString()) as { paths: string[] }).paths;
+};
+
+let tmp: string;
+beforeAll(() => { tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-paged-')); setChunkSizeForTests(3); });
+afterAll(() => { setChunkSizeForTests(512); fs.rmSync(tmp, { recursive: true, force: true }); });
+
+describe('paged keeper index = full index, after every edit', () => {
+  for (const fx of FIXTURES) {
+    it(fx, async () => {
+      const root = path.join(tmp, fx);
+      fs.cpSync(path.join(fixturesDir, fx), root, { recursive: true });
+      // Small fixtures: add copies of their own top-level source dirs/files until there are enough files for five
+      // distinct roles across several 3-file chunks.
+      for (let pad = 1; fs.readdirSync(root, { recursive: true }).length < 12 && pad <= 4; pad++) {
+        for (const e of fs.readdirSync(path.join(fixturesDir, fx))) {
+          if (e.startsWith('.') || /\.(json|lock|toml|xml|gradle)$/.test(e)) continue;
+          fs.cpSync(path.join(fixturesDir, fx, e), path.join(root, `pad${pad}`, e), { recursive: true });
+        }
+      }
+      const fullBase = path.join(tmp, `${fx}-full`), pagedBase = path.join(tmp, `${fx}-paged`);
+      const built = await buildIndex(root, [], [], true);
+      await saveCachedIndex(built, fullBase);
+      fs.cpSync(fullBase, pagedBase, { recursive: true });
+      const F = (await loadCachedIndex(root, fullBase, 'full'))!;
+      const P = (await loadCachedIndexPaged(root, pagedBase))!;
+      expect(P).not.toBeNull();
+
+      // Every file starts light; a heavy field throws instead of reading as empty.
+      const anyFile = [...P.files.values()][0];
+      expect(isLight(anyFile)).toBe(true);
+      expect(() => anyFile.imports).toThrow(LightAccessError);
+
+      const ids = [...F.files.keys()].filter((id) => !id.startsWith('.'));
+      expect(ids.length).toBeGreaterThanOrEqual(6);
+      const abs = (id: string): string => path.join(root, id);
+      const ext = (id: string): string => path.extname(id);
+      const [edit, del, addFrom, ren, readd] = [ids[0], ids[1], ids[2], ids[3], ids[ids.length - 1]];
+      const newId = path.join(path.dirname(addFrom), `paged_new${ext(addFrom)}`);
+      const renId = ren.slice(0, -ext(ren).length) + `_renamed${ext(ren)}`;
+      const readdBody = fs.readFileSync(abs(readd));
+
+      type Step = { name: string; run: () => void; changed: string[]; save: boolean };
+      const steps: Step[] = [
+        { name: 'edit', run: () => { const b = fs.readFileSync(abs(edit), 'utf8'); fs.writeFileSync(abs(edit), b.slice(0, Math.ceil(b.length / 2))); }, changed: [edit], save: true },
+        { name: 'delete', run: () => fs.rmSync(abs(del)), changed: [del], save: true },
+        { name: 'add + rename', run: () => { fs.copyFileSync(abs(addFrom), abs(newId)); fs.renameSync(abs(ren), abs(renId)); }, changed: [newId, ren, renId], save: true },
+        { name: 'delete, no save', run: () => fs.rmSync(abs(readd)), changed: [readd], save: false },
+        { name: 're-add', run: () => fs.writeFileSync(abs(readd), readdBody), changed: [readd], save: true },
+      ];
+      for (const st of steps) {
+        st.run();
+        const changed = new Set(st.changed.map(abs));
+        await patchIndex(F, changed, root);
+        await patchIndex(P, changed, root);
+        expect(lintIndexInvariants(P), `${fx} ${st.name}: lint`).toEqual([]);
+        if (!st.save) continue;
+        await saveCachedIndex(F, fullBase);
+        await saveCachedIndex(P, pagedBase);
+        const fromPaged = await loadCachedIndex(root, pagedBase, 'full');
+        expect(dump(fromPaged), `${fx} ${st.name}`).toBe(dump(await loadCachedIndex(root, fullBase, 'full')));
+        for (const f of P.files.values()) expect(isLight(f), `${fx} ${st.name}: ${f.id} light after save`).toBe(true);
+      }
+
+      // The delete left an empty slot (no renumbering) and the re-added file was appended, not put back.
+      const slots = table(root, pagedBase);
+      expect(slots).toContain('');
+      expect(slots.indexOf(readd)).toBe(slots.length - 1);
+
+      // find's Rust ranker ignores empty slots: same ranking as a compact save of the same index.
+      const compactBase = path.join(tmp, `${fx}-compact`);
+      await saveCachedIndex((await loadCachedIndex(root, pagedBase, 'full'))!, compactBase);
+      const sym = [...F.files.values()].flatMap((f) => f.symbols.map((s) => s.name))[0] ?? 'index';
+      const q = `${sym} ${path.basename(path.dirname(edit)) || 'src'} paged`;
+      const norm = (r: Awaited<ReturnType<typeof nativeRank>>) =>
+        ('ranked' in r ? r.ranked.map(([p, t]) => `${p}:${[...t].sort().join(',')}`) : [r.empty]);
+      expect(norm(await nativeRank(root, getCacheDir(root, pagedBase), q)))
+        .toEqual(norm(await nativeRank(root, getCacheDir(root, compactBase), q)));
+    }, 60_000);
+  }
+});

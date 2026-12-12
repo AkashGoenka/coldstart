@@ -148,7 +148,8 @@ fn load_index(root: &Path, cache_dir: &Path, cache_version: &str) -> R<Index> {
         }
         v
     }).collect();
-    let by_path: HashMap<String, u32> = paths.iter().enumerate().map(|(i, p)| (p.clone(), i as u32)).collect();
+    // A '' path is a deleted file's slot (paged keeper save, cache v20): never looked up, never ranked, not counted.
+    let by_path: HashMap<String, u32> = paths.iter().enumerate().filter(|(_, p)| !p.is_empty()).map(|(i, p)| (p.clone(), i as u32)).collect();
     Ok(Index { root: root.to_path_buf(), r#gen: meta.r#gen, paths, by_path, fpath, names })
 }
 
@@ -299,7 +300,7 @@ fn rank_w<const W: usize>(idx: &Index, collator: &icu_collator::CollatorBorrowed
     let mut empty_mask = [0u64; W];
     for (k, t) in folded.iter().enumerate() { if t.is_empty() { m_set(&mut empty_mask, k); } }
     // JS: fpath.includes('') is true for every file => a name hit for empty folded terms
-    let name_cov = |i: usize| m_or2(&m_or2(&nm[i].0, &nm[i].1), &empty_mask);
+    let name_cov = |i: usize| if idx.paths[i].is_empty() { [0u64; W] } else { m_or2(&m_or2(&nm[i].0, &nm[i].1), &empty_mask) };
     let known = |id: u32| name_cov(id as usize);
     let hits = scan_bodies(idx, &terms, &known, threads)?;
     let mut cov = vec![[0u64; W]; n];
@@ -308,7 +309,7 @@ fn rank_w<const W: usize>(idx: &Index, collator: &icu_collator::CollatorBorrowed
     if cov.iter().all(m_zero) { return Ok(Ranked { terms, empty: Some("no-match"), ranked: vec![], masks: vec![] }); }
     let mut df = vec![0u64; terms.len()];
     for m in &cov { if !m_zero(m) { for (k, d) in df.iter_mut().enumerate() { if m_bit(m, k) { *d += 1; } } } }
-    let nf = n as f64;
+    let nf = idx.paths.iter().filter(|p| !p.is_empty()).count() as f64; // live files only (empty slots skipped)
     let idf: Vec<f64> = df.iter().map(|&d| { let d = d as f64; libm::log(1.0 + (nf - d + 0.5) / (d + 0.5)) }).collect();
     let max_idf = idf.iter().cloned().fold(1.0f64, |a, b| if b > a { b } else { a });
     let mut items: Vec<(u32, f64)> = (0..n).filter(|&i| !m_zero(&cov[i])).map(|i| {

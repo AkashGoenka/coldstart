@@ -7,7 +7,7 @@ import { parseFile, buildFileId } from '../src/indexer/parser.js';
 import { resolveImports } from '../src/indexer/resolvers/index.js';
 import { buildGraph } from '../src/indexer/graph.js';
 import { addRailsSyntheticEdges } from '../src/indexer/rails-synthetic.js';
-import { buildFileDomains, isTestPath } from '../src/indexer/tokenize.js';
+import { isTestPath } from '../src/indexer/tokenize.js';
 import { buildContentTokenPostings } from '../src/indexer/content-tokens.js';
 import { buildSymbolEdges } from '../src/indexer/symbol-edges.js';
 import { baseIndexedFile } from '../src/indexer/indexed-file.js';
@@ -28,7 +28,6 @@ async function buildFull(rootDir: string): Promise<CodebaseIndex> {
     if (!parsed) continue;
     files.push({
       ...baseIndexedFile(id, wf.absolutePath, wf.relativePath, wf.language, parsed),
-      domainMap: buildFileDomains(wf.relativePath, parsed.exports),
       importedByCount: 0,
       transitiveImportedByCount: 0,
       isBarrel: false,
@@ -41,11 +40,9 @@ async function buildFull(rootDir: string): Promise<CodebaseIndex> {
   const { outEdges, inEdges } = buildGraph(files.map(f => f.id), edges);
   for (const f of files) f.importedByCount = inEdges.get(f.id)?.length ?? 0;
   const filesMap = new Map(files.map(f => [f.id, f]));
-  const tokenDocFreq = new Map<string, number>();
-  for (const f of files) for (const t of Object.keys(f.domainMap)) tokenDocFreq.set(t, (tokenDocFreq.get(t) ?? 0) + 1);
   return {
     rootDir, files: filesMap, edges, symbolEdges: buildSymbolEdges(files, outEdges, filesMap),
-    outEdges, inEdges, tokenDocFreq, contentTokenPostings: buildContentTokenPostings(files),
+    outEdges, inEdges, contentTokenPostings: buildContentTokenPostings(files),
     indexedAt: Date.now(), gitHead: '',
   };
 }

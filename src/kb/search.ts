@@ -106,13 +106,49 @@ const squash = (s: string): string => s.toLowerCase().replace(/[-_/.\s]+/g, '');
 // coverage, kb_write → kb write, src/kb/write-batch.ts → src kb write batch ts.
 // Plain English passes through. The SAME tokenizer runs on the query and the
 // note, so `kb-elicit` in a prompt meets `hooks/kb-elicit.mjs` in an anchor.
-const IDENT = /[A-Za-z0-9_$~][A-Za-z0-9_$.\/\-~]*[A-Za-z0-9_$]|[A-Za-z0-9]/g;
+//
+// An identifier is what the regex /[A-Za-z0-9_$~][A-Za-z0-9_$.\/\-~]*[A-Za-z0-9_$]|[A-Za-z0-9]/g matched. That
+// regex is quadratic on a long run such as `~~~~…` (every start scans the run, then backtracks), so it is applied
+// here in one pass per run of identifier characters instead: a match starts at a start character and, greedy,
+// ends at the LAST end character of the run (one position per run, computed once); without one, a lone
+// letter/digit still matches. Same output (pinned against the regex in tests/kb-search-tokenize.test.ts).
+const IDENT_RUN = /[A-Za-z0-9_$.\/\-~]+/g;
+const IDENT_START = /[A-Za-z0-9_$~]/;
+const IDENT_END = /[A-Za-z0-9_$]/;
+const ALNUM = /[A-Za-z0-9]/;
 const splitWord = (w: string): string => w
   .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
   .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
   .replace(/[_$.\/\-~]+/g, ' ');
-const splitIdentifiers = (text: string): string => text.replace(IDENT, (w) =>
-  /[a-z0-9][A-Z]|[A-Z]{2,}[a-z]|[_$\/~]|\w[.\-]\w/.test(w) ? splitWord(w) : w);
+const splitIdent = (w: string): string =>
+  /[a-z0-9][A-Z]|[A-Z]{2,}[a-z]|[_$\/~]|\w[.\-]\w/.test(w) ? splitWord(w) : w;
+/** Walk one run of identifier characters: `word` for each identifier the regex would match, `other` for each
+ *  character it would skip. Linear: the last end character is found once per run. */
+function scanRun(run: string, word: (w: string) => void, other: (c: string) => void): void {
+  let lastEnd = run.length - 1;
+  while (lastEnd >= 0 && !IDENT_END.test(run[lastEnd])) lastEnd--;
+  for (let i = 0; i < run.length;) {
+    const c = run[i];
+    if (IDENT_START.test(c) && lastEnd > i) {
+      word(run.slice(i, lastEnd + 1));
+      i = lastEnd + 1;
+    } else {
+      if (ALNUM.test(c)) word(c); else other(c);
+      i++;
+    }
+  }
+}
+export const splitIdentifiers = (text: string): string => text.replace(IDENT_RUN, (run) => {
+  let out = '';
+  scanRun(run, (w) => { out += splitIdent(w); }, (c) => { out += c; });
+  return out;
+});
+/** The identifiers in `text`, in order (= `text.match(IDENT)` of the old regex). */
+export function identWords(text: string): string[] {
+  const words: string[] = [];
+  for (const run of text.match(IDENT_RUN) ?? []) scanRun(run, (w) => words.push(w), () => {});
+  return words;
+}
 /** Glue words dropped from query AND note. Deliberately SMALL: on 80 labelled
  *  prompts, adding intent words (want/need/use/make/new/let…) cut the hook's
  *  right-note pages from 23/36 to 16/36 — idf already discounts common words,
@@ -193,7 +229,7 @@ const PATH_MATCH_BOOST = 100;
  *  counts as one occurrence in the note. Hook mode never uses it: a prompt
  *  sharing one symbol with a hub file is a graze. */
 function laneTwoTokens(kb: KbNotesIndex, query: string, anchorPaths: string[]): string[] {
-  const words = new Set((query.match(IDENT) ?? []).map((w) => w.toLowerCase()));
+  const words = new Set(identWords(query).map((w) => w.toLowerCase()));
   const out: string[] = [];
   for (const p of anchorPaths) {
     for (const s of kb.anchors[p] ?? []) if (words.has(s.toLowerCase())) out.push(...tokenize(s));

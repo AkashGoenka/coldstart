@@ -18,7 +18,7 @@ import type { CoChangeIndex } from '../src/indexer/cochange.js';
 function file(id: string, symbols: string[] = []): IndexedFile {
   return {
     id, path: '/' + id, relativePath: id, language: 'typescript',
-    domainMap: {}, exports: [], hasDefaultExport: false, imports: [],
+    exports: [], hasDefaultExport: false, imports: [],
     hash: 'h', lineCount: 1, tokenEstimate: 1, importedByCount: 0,
     transitiveImportedByCount: 0, isBarrel: false, isTestFile: false,
     symbols: symbols.map((name): SymbolNode => ({

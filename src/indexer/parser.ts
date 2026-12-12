@@ -611,7 +611,7 @@ function parseByLanguage(
 
   // Token-only fallback: template formats (erb, haml, slim), static assets
   // (html, css, json, markdown), and unsupported languages. No AST parsing —
-  // the file is still indexed so its path/filename tokens feed domainMap.
+  // the file is still indexed (by path).
   return {
     imports: [],
     exports: [],

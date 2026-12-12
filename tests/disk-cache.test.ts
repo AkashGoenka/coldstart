@@ -14,7 +14,6 @@ function makeFile(rel: string, over: Partial<IndexedFile> = {}): IndexedFile {
     path: `/repo${sep}${rel}`,
     relativePath: rel,
     language: 'typescript',
-    domainMap: { auth: { filename: 1, path: 0, symbol: 2 } },
     exports: ['AuthService'],
     hasDefaultExport: true,
     imports: ['./util'],
@@ -63,7 +62,6 @@ function makeIndex(rootDir: string): CodebaseIndex {
     ],
     outEdges: new Map([['src/a.ts', ['src/b.ts']]]),
     inEdges: new Map([['src/b.ts', ['src/a.ts']]]),
-    tokenDocFreq: new Map([['auth', 2]]),
     contentTokenPostings: new Map([['loadstaging', ['src/a.ts']]]),
     indexedAt: 1700000000000,
     gitHead: 'deadbeef',
@@ -86,7 +84,6 @@ describe('disk-cache v18 segments', () => {
     expect(idx.profile).toBeUndefined();
     const a = idx.files.get('src/a.ts')!;
     expect(a.path).toBe(rootDir + sep + 'src/a.ts');
-    expect(a.domainMap).toEqual({ auth: { filename: 1, path: 0, symbol: 2 } });
     expect(a.exports).toEqual(['AuthService']);
     expect(a.imports).toEqual(['./util']);
     expect(a.hash).toBe('abc123');
@@ -107,7 +104,6 @@ describe('disk-cache v18 segments', () => {
     expect(b.reexportRatio).toBe(0.5);
     expect(b.djangoConventionRefs).toEqual([{ kind: 'middleware', value: 'x.Y' }]);
     expect(b.contentTokens).toBeUndefined();
-    expect(idx.tokenDocFreq.get('auth')).toBe(2);
     expect(idx.edges).toEqual([{ from: 'src/a.ts', to: 'src/b.ts', type: 'import', specifier: './b' }]);
     expect(idx.symbolEdges).toEqual([
       { from: 'src/a.ts#AuthService', to: 'src/b.ts#helper', type: 'calls', line: 22 },
@@ -134,13 +130,11 @@ describe('disk-cache v18 segments', () => {
     expect(idx.edges[0].specifier).toBe('./b');
     expect(idx.contentTokenPostings.get('loadstaging')).toEqual(['src/a.ts']);
     // keeper-only data is deliberately absent
-    expect(a.domainMap).toEqual({});
     expect(a.exports).toEqual([]);
     expect(a.imports).toEqual([]);
     expect(a.hash).toBe('');
     expect(a.symbols[0].calls).toEqual([]);
     expect(idx.symbolEdges).toEqual([]);
-    expect(idx.tokenDocFreq.size).toBe(0);
   });
 
   it('gs profile adds symbolEdges', async () => {

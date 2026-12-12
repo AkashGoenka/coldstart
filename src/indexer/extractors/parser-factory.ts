@@ -127,7 +127,9 @@ export function ensureParsersReady(): Promise<void> {
  * the captured Memory by hand). Those views are closure-private, so they can't
  * be repaired: the module is re-required instead. The old objects are not
  * deleted (freeing a structure interrupted mid-write is riskier than letting
- * GC drop it), and this only runs when a file hit the time limit.
+ * GC drop it). Runs when a file hit the time limit, and in the keeper when it
+ * has been idle a while (IndexManager.armParserUnload): the runtime + every
+ * grammar is ~32 MB the next patch reloads in well under 100 ms.
  *
  * Synchronous: it only marks everything unloaded and drops the require-cache
  * entry. Until the reload, getParser() throws instead of handing out a parser
@@ -138,7 +140,17 @@ export function resetParsers(): void {
   if (!runtime) return;
   runtime = null;
   runtimeSync = null;
-  delete require.cache[require.resolve('web-tree-sitter')];
+  const id = require.resolve('web-tree-sitter');
+  const mod = require.cache[id];
+  delete require.cache[id];
+  // Node ALSO records a required module in its parent's `children`. Left there, the old runtime (its wasm memory,
+  // ~32–40 MB) stays reachable for the life of the process: every reset leaked one whole runtime (measured: 40 → 79
+  // → 117 MB external over three resets; back to 2 MB with this).
+  for (const parent of [mod?.parent, ...Object.values(require.cache)]) {
+    const kids = parent?.children;
+    const i = kids && mod ? kids.indexOf(mod) : -1;
+    if (i !== -1) kids!.splice(i, 1);
+  }
   for (const entry of pendingWasm) {
     if (!entry.loaded) continue;
     entry.loaded = false;

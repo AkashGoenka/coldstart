@@ -159,7 +159,7 @@ beforeAll(async () => {
     parsed.set(name, p.symbols);
     files.push({
       ...baseIndexedFile(id, join(dir, name), name, lang, p),
-      domainMap: {}, importedByCount: 0, transitiveImportedByCount: 0, isBarrel: false, isTestFile: false,
+      importedByCount: 0, transitiveImportedByCount: 0, isBarrel: false, isTestFile: false,
     });
   }
 });
@@ -247,7 +247,7 @@ describe('gs --symbol shows same-file callers', () => {
     const outEdges = new Map(files.map(f => [f.id, [] as string[]]));
     return {
       rootDir: dir, files: fm, edges: [], symbolEdges: buildSymbolEdges(files, outEdges, fm),
-      outEdges, inEdges: new Map(), tokenDocFreq: new Map(), contentTokenPostings: new Map(),
+      outEdges, inEdges: new Map(), contentTokenPostings: new Map(),
     } as unknown as CodebaseIndex;
   }
 
