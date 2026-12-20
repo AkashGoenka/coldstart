@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { saveCachedIndex, loadCachedIndex } from '../src/cache/disk-cache.js';
+import { closeLazyIndex } from '../src/cache/index-db.js';
 import type { CodebaseIndex, IndexedFile } from '../src/types.js';
 
 /** v18 segment round-trip: consumer profiles load exactly their segments,
@@ -76,7 +77,14 @@ describe('disk-cache v18 segments', () => {
     cacheBase = mkdtempSync(join(tmpdir(), 'cs-cache-'));
     await saveCachedIndex(makeIndex(rootDir), cacheBase);
   });
-  afterAll(() => rmSync(cacheBase, { recursive: true, force: true }));
+  // find/gs loads are lazy: each holds an open index.db handle, which Windows will not let the cleanup delete
+  const lazyOpened: any[] = [];
+  const loadLazy = async (profile: 'find' | 'gs') => {
+    const ix = await loadCachedIndex(rootDir, cacheBase, profile);
+    if (ix) lazyOpened.push(ix);
+    return ix;
+  };
+  afterAll(() => { for (const ix of lazyOpened) closeLazyIndex(ix); rmSync(cacheBase, { recursive: true, force: true }); });
 
   it('full profile reproduces every field', async () => {
     const idx = (await loadCachedIndex(rootDir, cacheBase, 'full'))!;
@@ -117,7 +125,7 @@ describe('disk-cache v18 segments', () => {
   });
 
   it('find profile: core fields live, build fields empty, no symbolEdges', async () => {
-    const idx = (await loadCachedIndex(rootDir, cacheBase, 'find'))!;
+    const idx = (await loadLazy('find'))!;
     expect(idx.profile).toBe('find');
     const a = idx.files.get('src/a.ts')!;
     // what find READS survives
@@ -138,7 +146,7 @@ describe('disk-cache v18 segments', () => {
   });
 
   it('gs profile adds symbolEdges', async () => {
-    const idx = (await loadCachedIndex(rootDir, cacheBase, 'gs'))!;
+    const idx = (await loadLazy('gs'))!;
     expect(idx.profile).toBe('gs');
     expect(idx.symbolEdges.length).toBe(3);
     expect(idx.symbolEdges[0].from).toBe('src/a.ts#AuthService');
@@ -146,7 +154,7 @@ describe('disk-cache v18 segments', () => {
   });
 
   it('refuses to save a partial index', async () => {
-    const partial = (await loadCachedIndex(rootDir, cacheBase, 'find'))!;
+    const partial = (await loadLazy('find'))!;
     await expect(saveCachedIndex(partial, cacheBase)).rejects.toThrow(/partial index/);
   });
 
@@ -156,7 +164,7 @@ describe('disk-cache v18 segments', () => {
     const old = makeIndex(rootDir);
     old.indexedAt = 1000; // 1970
     await saveCachedIndex(old, cacheBase);
-    const idx = await loadCachedIndex(rootDir, cacheBase, 'find');
+    const idx = await loadLazy('find');
     expect(idx).not.toBeNull();
   });
 });

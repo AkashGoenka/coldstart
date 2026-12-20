@@ -15,6 +15,24 @@ export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-was
  */
 export declare function coverage(root: string, cacheDir: string, terms: Array<string>, cacheVersion: string, threads?: number | undefined | null): Promise<unknown>
 
+/** Close the connection (idempotent). Later calls with this handle throw. */
+export declare function dbClose(h: number): void
+
+/** Run one or more `;`-separated statements without parameters (schema, PRAGMA, BEGIN/COMMIT). */
+export declare function dbExec(h: number, sql: string): void
+
+/** Open (and create, unless `readonly`) the database at `path`; returns its handle. */
+export declare function dbOpen(path: string, readonly?: boolean | undefined | null): number
+
+/** Run a query; every result row is an array of column values in SELECT order. */
+export declare function dbQuery(h: number, sql: string, params?: Array<JsVal> | undefined | null): Array<Array<JsVal>>
+
+/**
+ * Run ONE prepared statement once per row of `rows`. Returns the total number of changed rows. The caller owns the
+ * transaction (BEGIN … COMMIT around it), so a batch costs one prepare and no per-row fsync.
+ */
+export declare function dbRunMany(h: number, sql: string, rows: Array<Array<JsVal>>): number
+
 /**
  * Rank the indexed files of `root` for `query`, reading the keeper's cache in `cache_dir` (the repo's dir). Runs on the
  * libuv thread pool; the body scan uses `threads` walker threads (default 4: measured fastest on JMRI, 8 is slower).

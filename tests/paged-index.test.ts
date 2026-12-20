@@ -14,6 +14,9 @@ import {
   saveCachedIndex, loadCachedIndex, loadCachedIndexPaged, getCacheDir, setChunkSizeForTests,
 } from '../src/cache/disk-cache.js';
 import { isLight, LightAccessError } from '../src/cache/light.js';
+import { loadIndexDb, openIndexDbLazy, importEdgesFrom, closeLazyIndex, lazyCallEdges } from '../src/cache/index-db.js';
+import { handleGetStructure } from '../src/server/tools.js';
+import type { SymbolEdge } from '../src/types.js';
 import { patchIndex } from '../src/indexer/patch.js';
 import { lintIndexInvariants } from '../src/indexer/invariants.js';
 import { nativeRank } from '../src/server/native-rank.js';
@@ -94,6 +97,47 @@ describe('paged keeper index = full index, after every edit', () => {
         await saveCachedIndex(P, pagedBase);
         const fromPaged = await loadCachedIndex(root, pagedBase, 'full');
         expect(dump(fromPaged), `${fx} ${st.name}`).toBe(dump(await loadCachedIndex(root, fullBase, 'full')));
+        // index.db (written by the same saves) decodes to exactly what the gz cache decodes to, paged and full
+        expect(dump(await loadIndexDb(getCacheDir(root, pagedBase))), `${fx} ${st.name}: paged index.db`).toBe(dump(fromPaged));
+        expect(dump(await loadIndexDb(getCacheDir(root, fullBase))), `${fx} ${st.name}: full index.db`)
+          .toBe(dump(await loadCachedIndex(root, fullBase, 'full')));
+        // find's lazy index over index.db = the gz 'gs' decode minus symbol edges, read key by key AND by iteration
+        const gz = (await loadCachedIndex(root, pagedBase, 'gs', false))!;
+        const lazy = (await openIndexDbLazy(getCacheDir(root, pagedBase), 'find'))!.index;
+        for (const id of gz.files.keys()) {
+          expect(JSON.stringify(lazy.files.get(id)), `${fx} ${st.name}: lazy get ${id}`).toBe(JSON.stringify(gz.files.get(id)));
+          expect(lazy.outEdges.get(id)).toEqual(gz.outEdges.get(id));
+          expect(lazy.inEdges.get(id)).toEqual(gz.inEdges.get(id));
+          expect(importEdgesFrom(lazy, id)).toEqual(gz.edges.filter((e) => e.from === id));
+        }
+        for (const [tok, list] of gz.contentTokenPostings) expect(lazy.contentTokenPostings.get(tok)).toEqual(list);
+        const asGs = {
+          rootDir: lazy.rootDir, indexedAt: lazy.indexedAt, gitHead: lazy.gitHead, files: lazy.files, edges: lazy.edges,
+          outEdges: lazy.outEdges, inEdges: lazy.inEdges, contentTokenPostings: lazy.contentTokenPostings,
+          symbolEdges: gz.symbolEdges, profile: 'gs',
+        } as CodebaseIndex; // gz key order, so the JSON dumps compare
+        expect(dump(asGs), `${fx} ${st.name}: lazy dump`).toBe(dump(gz));
+        closeLazyIndex(lazy);
+        // gs's lazy index: call edges read by slot = the symbolEdges scan, and every gs page = the gz index's page
+        const lgs = (await openIndexDbLazy(getCacheDir(root, pagedBase), 'gs'))!.index;
+        const calls = lazyCallEdges(lgs)!;
+        expect(calls, `${fx}: no '#' path, so the slot reads apply`).not.toBeNull();
+        const co = null;
+        for (const id of gz.files.keys()) {
+          const own = new Set(gz.files.get(id)!.symbols.map((s) => s.id));
+          const isCall = (e: SymbolEdge): boolean => e.type === 'calls';
+          expect(calls.into(id), `${fx} ${st.name}: calls into ${id}`).toEqual(gz.symbolEdges.filter((e) => isCall(e) && own.has(e.to)));
+          expect(calls.from(id), `${fx} ${st.name}: calls from ${id}`).toEqual(gz.symbolEdges.filter((e) => isCall(e) && own.has(e.from)));
+          const sym = gz.files.get(id)!.symbols[0]?.name;
+          for (const args of [
+            { file_path: id }, { file_path: id, view: 'callers' as const }, { file_path: id, view: 'imports' as const },
+            { file_path: id, view: 'importers' as const, match: sym ?? 'x' }, ...(sym ? [{ file_path: id, symbol: sym }] : []),
+          ]) {
+            expect(JSON.stringify(handleGetStructure(lgs, args, co)), `${fx} ${st.name}: gs ${JSON.stringify(args)}`)
+              .toBe(JSON.stringify(handleGetStructure(gz, args, co)));
+          }
+        }
+        closeLazyIndex(lgs);
         for (const f of P.files.values()) expect(isLight(f), `${fx} ${st.name}: ${f.id} light after save`).toBe(true);
       }
 

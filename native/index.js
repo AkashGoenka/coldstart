@@ -632,7 +632,12 @@ if (
   }
 }
 
-const { coverage, rank } = nativeBinding
+const { coverage, dbClose, dbExec, dbOpen, dbQuery, dbRunMany, rank } = nativeBinding
 export { coverage }
+export { dbClose }
+export { dbExec }
+export { dbOpen }
+export { dbQuery }
+export { dbRunMany }
 export { rank }
 export const __napiBindingTarget = __napiLoadedBindingTarget

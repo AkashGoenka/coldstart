@@ -18,6 +18,7 @@ import {
 } from '../src/keeper.js';
 import { runStatus } from '../src/status.js';
 import { writeLock } from '../src/daemon-lock.js';
+import { closeLazyIndex } from '../src/cache/index-db.js';
 import {
   saveCachedIndex, loadCachedIndex, getCacheDir,
 } from '../src/cache/disk-cache.js';
@@ -779,7 +780,9 @@ describe('disk-cache generations', () => {
     const file = JSON.parse(fs.readFileSync(path.join(cdir, 'meta.json'), 'utf8')).segments['fingerprints.json'].file;
     fs.writeFileSync(path.join(cdir, file), '[[1,2]]');
     expect(await loadCachedIndex(testRoot, cacheDir, 'full')).toBeNull();
-    expect(await loadCachedIndex(testRoot, cacheDir, 'find')).not.toBeNull(); // readers never read it
+    const lazy = await loadCachedIndex(testRoot, cacheDir, 'find');
+    expect(lazy).not.toBeNull(); // readers never read it
+    closeLazyIndex(lazy!); // an open index.db handle blocks the Windows cleanup
   });
 
   it('load after each save returns latest data', async () => {

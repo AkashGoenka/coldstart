@@ -24,6 +24,7 @@ import type { CodebaseIndex, IndexedFile, SymbolNode } from '../types.js';
 import type { FoldedNote } from '../kb/types.js';
 import { deriveRelatedFiles } from '../indexer/content-tokens.js';
 import { nativeRank, takePrestarted, type NativeRanking } from './native-rank.js';
+import { importEdgesFrom, prefetchFiles, warmLazyIndex } from '../cache/index-db.js';
 import { cacheSource } from '../cache/disk-cache.js';
 import { loadAll, notebookExists } from '../kb/store.js';
 import { NOTES_REL } from '../kb/raw-log.js';
@@ -424,7 +425,9 @@ export interface FileRanking {
 async function rankNative(index: CodebaseIndex, root: string, rawQuery: string): Promise<NativeRanking> {
   const src = cacheSource.get(index);
   if (!src) throw new Error('coldstart find: this index has no on-disk cache to rank from (the find ranker reads the keeper\'s cache)');
-  let r: NativeRanking | null = (await takePrestarted(src.dir, rawQuery)?.catch(() => null)) ?? null;
+  const pending = takePrestarted(src.dir, rawQuery) ?? nativeRank(root, src.dir, rawQuery);
+  warmLazyIndex(index); // synchronous, on the main thread, while the ranking runs on the thread pool
+  let r: NativeRanking | null = (await pending.catch(() => null)) ?? null;
   for (let attempt = 0; attempt < 3 && (!r || r.generation !== src.gen); attempt++) {
     r = await nativeRank(root, src.dir, rawQuery);
   }
@@ -449,6 +452,7 @@ export async function rankFiles(index: CodebaseIndex, root: string, rawQuery: st
   const nr = await rankNative(index, root, rawQuery);
   if ('empty' in nr) return { empty: nr.empty, terms: nr.terms };
   const coverage = new Map(nr.ranked);
+  prefetchFiles(index, nr.ranked.map(([rel]) => rel)); // lazy index: score() reads every ranked file
 
   const df = docFreq(coverage, terms);
   const nFiles = index.files.size;
@@ -810,8 +814,7 @@ export async function buildRichPage(index: CodebaseIndex, root: string, rawQuery
     // inventory, alias, flow-step role) keep the preview — they don't
     // describe the file's content.
     if (noteSummarized) return out;
-    const specToTarget = index.edges
-      .filter((e) => e.from === rel)
+    const specToTarget = importEdgesFrom(index, rel)
       .map((e) => ({ spec: e.specifier, target: index.files.get(e.to)?.relativePath ?? e.to }));
     const preview = convergencePreview(file, terms, df, nFiles, specToTarget);
     if (compact) { out.push(...compactPreview(preview)); return out; }

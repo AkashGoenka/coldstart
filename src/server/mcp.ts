@@ -227,187 +227,190 @@ export function registerToolHandlers(
       };
     }
     const { index, isRebuilding } = ctx;
+    try {
+      let result: object;
 
-    let result: object;
-
-    switch (name) {
-      case 'find':
-        result = await handleFind(index, {
-          query: (params['query'] ?? params['domain_filter']) as string | undefined,
-        });
-        break;
-
-      case 'gs': {
-        // Re-read per call rather than caching: this server is long-lived and
-        // the keeper rewrites the sidecar whenever HEAD moves, so a cached copy
-        // would go stale across a branch switch. Small JSON, sync read.
-        const { loadCoChange } = await import('../indexer/cochange.js');
-        result = handleGetStructure(index, {
-          file_path: (params['file_path'] ?? params['file'] ?? params['file_name']) as string,
-          match: params['match'] as string | undefined,
-          symbol: params['symbol'] as string | undefined,
-          view: params['view'] as 'full' | 'symbols' | 'imports' | 'importers' | 'callers' | undefined,
-        }, loadCoChange(index.rootDir));
-        break;
-      }
-
-      case 'kb_search': {
-        // Same page as CLI `kb search` (src/kb/ask.ts): notes + code files for a question.
-        const { kbAsk, renderAskPage } = await import('../kb/ask.js');
-        const { loadKbNotesIndex } = await import('../kb/notes-index.js');
-        const query = String(params['query'] ?? '');
-        if (!query.trim()) {
-          result = { error: 'kb_search needs a `query`' };
-          break;
-        }
-        const a = await kbAsk(index.rootDir, index, query, { notesIndex: loadKbNotesIndex(index.rootDir, opts.cacheDir), surface: 'mcp' });
-        result = { __rawText: renderAskPage(a) };
-        break;
-      }
-
-      case 'kb_lookup': {
-        const { kbLookup, renderLookup } = await import('../kb/lookup.js');
-        const path = String(params['path'] ?? params['file_path'] ?? params['file'] ?? '');
-        if (!path.trim()) {
-          result = { error: 'kb_lookup needs a `path` (exact repo-relative file path)' };
-          break;
-        }
-        const symbol = params['symbol'] ? String(params['symbol']) : undefined;
-        const lookup = kbLookup(index.rootDir, path, symbol);
-        result = { __rawText: renderLookup(lookup) };
-        break;
-      }
-
-      case 'kb_write': {
-        const { initSkeleton } = await import('../kb/store.js');
-        const { writeGuideMcp } = await import('../kb/write-guide.js');
-        const { kbWriteBatch } = await import('../kb/write-batch.js');
-        // `specs` (array) is the capture path — all notes in one call, errors
-        // reported together, coverage finalized once. `spec` (object) stays a
-        // batch of one for a single/manual write. Neither → the full guide.
-        const rawSpecs = params['specs'] ?? params['spec'];
-        const isBatch = Array.isArray(rawSpecs);
-        // FLOW DECISION (same metric line as CLI `kb write --decision` / `kb flow-decision`), alone or with the write
-        const decision = String(params['decision'] ?? '');
-        if (['none', 'new', 'update'].includes(decision)) {
-          const { logMetric, notebookExists } = await import('../kb/store.js');
-          if (notebookExists(index.rootDir)) logMetric(index.rootDir, 'capture', {
-            event: 'flow-decision', decision,
-            id: params['decision_id'] ? String(params['decision_id']) : undefined,
-            why: params['why'] ? String(params['why']) : undefined,
-            session: params['session'] ? String(params['session']) : undefined,
+      switch (name) {
+        case 'find':
+          result = await handleFind(index, {
+            query: (params['query'] ?? params['domain_filter']) as string | undefined,
           });
-          if (rawSpecs === undefined || rawSpecs === null) { result = { status: 'recorded', decision }; break; }
-        }
-        if (rawSpecs === undefined || rawSpecs === null
-          || (!isBatch && (typeof rawSpecs !== 'object'))) {
-          result = { __rawText: writeGuideMcp() };
+          break;
+
+        case 'gs': {
+          // Re-read per call rather than caching: this server is long-lived and
+          // the keeper rewrites the sidecar whenever HEAD moves, so a cached copy
+          // would go stale across a branch switch. Small JSON, sync read.
+          const { loadCoChange } = await import('../indexer/cochange.js');
+          result = handleGetStructure(index, {
+            file_path: (params['file_path'] ?? params['file'] ?? params['file_name']) as string,
+            match: params['match'] as string | undefined,
+            symbol: params['symbol'] as string | undefined,
+            view: params['view'] as 'full' | 'symbols' | 'imports' | 'importers' | 'callers' | undefined,
+          }, loadCoChange(index.rootDir));
           break;
         }
-        const specs = (isBatch ? rawSpecs : [rawSpecs]) as import('../kb/write.js').WriteSpec[];
-        if (!specs.length) { result = { __rawText: writeGuideMcp() }; break; }
-        initSkeleton(index.rootDir); // first write creates the notebook
-        const batch = await kbWriteBatch(index.rootDir, specs, {
-          into: params['into'] ? String(params['into']) : undefined,
-          isNew: Boolean(params['is_new']),
-          session: params['session'] ? String(params['session']) : undefined,
-          agent: params['agent'] ? String(params['agent']) : undefined,
-        });
-        // same ping as CLI `kb write` (it used to wait for the next keeper save or prompt)
-        if (batch.outcomes.some((o) => o.status === 'written')) {
-          const { notifyEmbedder, repoCacheDir } = await import('../../hooks/embed-client.mjs');
-          void notifyEmbedder('notes-changed', index.rootDir, repoCacheDir(index.rootDir), {}, { optIn: false }).catch(() => {});
+
+        case 'kb_search': {
+          // Same page as CLI `kb search` (src/kb/ask.ts): notes + code files for a question.
+          const { kbAsk, renderAskPage } = await import('../kb/ask.js');
+          const { loadKbNotesIndex } = await import('../kb/notes-index.js');
+          const query = String(params['query'] ?? '');
+          if (!query.trim()) {
+            result = { error: 'kb_search needs a `query`' };
+            break;
+          }
+          const a = await kbAsk(index.rootDir, index, query, { notesIndex: loadKbNotesIndex(index.rootDir, opts.cacheDir), surface: 'mcp' });
+          result = { __rawText: renderAskPage(a) };
+          break;
         }
-        if (!isBatch) {
-          // Single-spec result stays shape-compatible with the pre-batch tool.
-          const o = batch.outcomes[0];
-          if (o.status === 'error') result = { error: o.message };
-          else if (o.status === 'candidates') {
-            result = {
-              status: 'candidates',
-              candidates: o.candidates,
-              message: `${o.message} Re-call kb_write with the same spec plus \`into: "<id>"\` to merge into one of these, or \`is_new: true\` to create a new note.`,
-            };
+
+        case 'kb_lookup': {
+          const { kbLookup, renderLookup } = await import('../kb/lookup.js');
+          const path = String(params['path'] ?? params['file_path'] ?? params['file'] ?? '');
+          if (!path.trim()) {
+            result = { error: 'kb_lookup needs a `path` (exact repo-relative file path)' };
+            break;
+          }
+          const symbol = params['symbol'] ? String(params['symbol']) : undefined;
+          const lookup = kbLookup(index.rootDir, path, symbol);
+          result = { __rawText: renderLookup(lookup) };
+          break;
+        }
+
+        case 'kb_write': {
+          const { initSkeleton } = await import('../kb/store.js');
+          const { writeGuideMcp } = await import('../kb/write-guide.js');
+          const { kbWriteBatch } = await import('../kb/write-batch.js');
+          // `specs` (array) is the capture path — all notes in one call, errors
+          // reported together, coverage finalized once. `spec` (object) stays a
+          // batch of one for a single/manual write. Neither → the full guide.
+          const rawSpecs = params['specs'] ?? params['spec'];
+          const isBatch = Array.isArray(rawSpecs);
+          // FLOW DECISION (same metric line as CLI `kb write --decision` / `kb flow-decision`), alone or with the write
+          const decision = String(params['decision'] ?? '');
+          if (['none', 'new', 'update'].includes(decision)) {
+            const { logMetric, notebookExists } = await import('../kb/store.js');
+            if (notebookExists(index.rootDir)) logMetric(index.rootDir, 'capture', {
+              event: 'flow-decision', decision,
+              id: params['decision_id'] ? String(params['decision_id']) : undefined,
+              why: params['why'] ? String(params['why']) : undefined,
+              session: params['session'] ? String(params['session']) : undefined,
+            });
+            if (rawSpecs === undefined || rawSpecs === null) { result = { status: 'recorded', decision }; break; }
+          }
+          if (rawSpecs === undefined || rawSpecs === null
+            || (!isBatch && (typeof rawSpecs !== 'object'))) {
+            result = { __rawText: writeGuideMcp() };
+            break;
+          }
+          const specs = (isBatch ? rawSpecs : [rawSpecs]) as import('../kb/write.js').WriteSpec[];
+          if (!specs.length) { result = { __rawText: writeGuideMcp() }; break; }
+          initSkeleton(index.rootDir); // first write creates the notebook
+          const batch = await kbWriteBatch(index.rootDir, specs, {
+            into: params['into'] ? String(params['into']) : undefined,
+            isNew: Boolean(params['is_new']),
+            session: params['session'] ? String(params['session']) : undefined,
+            agent: params['agent'] ? String(params['agent']) : undefined,
+          });
+          // same ping as CLI `kb write` (it used to wait for the next keeper save or prompt)
+          if (batch.outcomes.some((o) => o.status === 'written')) {
+            const { notifyEmbedder, repoCacheDir } = await import('../../hooks/embed-client.mjs');
+            void notifyEmbedder('notes-changed', index.rootDir, repoCacheDir(index.rootDir), {}, { optIn: false }).catch(() => {});
+          }
+          if (!isBatch) {
+            // Single-spec result stays shape-compatible with the pre-batch tool.
+            const o = batch.outcomes[0];
+            if (o.status === 'error') result = { error: o.message };
+            else if (o.status === 'candidates') {
+              result = {
+                status: 'candidates',
+                candidates: o.candidates,
+                message: `${o.message} Re-call kb_write with the same spec plus \`into: "<id>"\` to merge into one of these, or \`is_new: true\` to create a new note.`,
+              };
+            } else {
+              result = {
+                status: 'written', op: o.op, id: o.id, warnings: o.warnings ?? [],
+                ...(batch.coverage ? { coverage: batch.coverage } : {}),
+              };
+            }
           } else {
             result = {
-              status: 'written', op: o.op, id: o.id, warnings: o.warnings ?? [],
+              status: 'batch',
+              written: batch.written,
+              errors: batch.errors,
+              candidates: batch.candidates,
+              results: batch.outcomes,
               ...(batch.coverage ? { coverage: batch.coverage } : {}),
             };
           }
-        } else {
-          result = {
-            status: 'batch',
-            written: batch.written,
-            errors: batch.errors,
-            candidates: batch.candidates,
-            results: batch.outcomes,
-            ...(batch.coverage ? { coverage: batch.coverage } : {}),
-          };
+          break;
         }
-        break;
-      }
 
-      // Parity with `coldstart kb repair`: same detection, same worklist text
-      // (and the same mechanical symbol backfill run first), so the
-      // instructions are not something one wrapper happens to say.
-      case 'kb_repair': {
-        const { planRepairs, repairWorklist, mechanicalSymbolRepair } = await import('../kb/repair.js');
-        const mechanical = await mechanicalSymbolRepair(index.rootDir);
-        const report = planRepairs(index.rootDir);
-        const prefix = mechanical.fixed.length
-          ? `kb repair: mechanically backfilled anchor symbols (from the code index — no judgement `
-            + `needed) on ${mechanical.fixed.length} note${mechanical.fixed.length === 1 ? '' : 's'}:\n`
-            + mechanical.fixed.map((f) => `  - ${f.note} (${f.path}): ${f.symbols.join(', ')}`).join('\n') + '\n\n'
-          : '';
-        result = { __rawText: prefix + repairWorklist(report) };
-        break;
-      }
-      case 'kb_status': {
-        const { loadAll } = await import('../kb/store.js');
-        const { stampAnchors } = await import('../kb/freshness.js');
-        const { notes, warnings } = loadAll(index.rootDir);
-        const paths = Array.isArray(params['paths'])
-          ? (params['paths'] as unknown[]).map((p) => String(p)).filter(Boolean)
-          : undefined;
-        if (paths?.length) {
-          result = {
-            paths: paths.map((p) => ({
-              path: p,
-              notes: notes
-                .filter((n) => n.anchors.some((a) => a.path === p))
-                .map((n) => ({
-                  id: n.id, type: n.type, title: n.title, status: n.status,
-                  state: stampAnchors(index.rootDir, n.anchors.filter((a) => a.path === p))[0]?.state ?? 'unverified',
-                })),
-            })),
-          };
-        } else {
-          const byType = { file: 0, flow: 0, lesson: 0 };
-          let flagged = 0, superseded = 0;
-          for (const n of notes) {
-            byType[n.type]++;
-            if (n.status !== 'active') superseded++;
-            else if (stampAnchors(index.rootDir, n.anchors).some((s) => s.state === 'changed' || s.state === 'missing')) flagged++;
+        // Parity with `coldstart kb repair`: same detection, same worklist text
+        // (and the same mechanical symbol backfill run first), so the
+        // instructions are not something one wrapper happens to say.
+        case 'kb_repair': {
+          const { planRepairs, repairWorklist, mechanicalSymbolRepair } = await import('../kb/repair.js');
+          const mechanical = await mechanicalSymbolRepair(index.rootDir);
+          const report = planRepairs(index.rootDir);
+          const prefix = mechanical.fixed.length
+            ? `kb repair: mechanically backfilled anchor symbols (from the code index — no judgement `
+              + `needed) on ${mechanical.fixed.length} note${mechanical.fixed.length === 1 ? '' : 's'}:\n`
+              + mechanical.fixed.map((f) => `  - ${f.note} (${f.path}): ${f.symbols.join(', ')}`).join('\n') + '\n\n'
+            : '';
+          result = { __rawText: prefix + repairWorklist(report) };
+          break;
+        }
+        case 'kb_status': {
+          const { loadAll } = await import('../kb/store.js');
+          const { stampAnchors } = await import('../kb/freshness.js');
+          const { notes, warnings } = loadAll(index.rootDir);
+          const paths = Array.isArray(params['paths'])
+            ? (params['paths'] as unknown[]).map((p) => String(p)).filter(Boolean)
+            : undefined;
+          if (paths?.length) {
+            result = {
+              paths: paths.map((p) => ({
+                path: p,
+                notes: notes
+                  .filter((n) => n.anchors.some((a) => a.path === p))
+                  .map((n) => ({
+                    id: n.id, type: n.type, title: n.title, status: n.status,
+                    state: stampAnchors(index.rootDir, n.anchors.filter((a) => a.path === p))[0]?.state ?? 'unverified',
+                  })),
+              })),
+            };
+          } else {
+            const byType = { file: 0, flow: 0, lesson: 0 };
+            let flagged = 0, superseded = 0;
+            for (const n of notes) {
+              byType[n.type]++;
+              if (n.status !== 'active') superseded++;
+              else if (stampAnchors(index.rootDir, n.anchors).some((s) => s.state === 'changed' || s.state === 'missing')) flagged++;
+            }
+            result = { total: notes.length, byType, flagged, superseded, warnings: warnings.length };
           }
-          result = { total: notes.length, byType, flagged, superseded, warnings: warnings.length };
+          break;
         }
-        break;
+
+        default:
+          result = { error: `Unknown tool: ${name}` };
       }
 
-      default:
-        result = { error: `Unknown tool: ${name}` };
+      // _indexStatus deliberately dropped: per-call byte savings on hot path; if
+      // the agent needs a stale-snapshot warning it is one query away via GO.
+      void isRebuilding;
+
+      const isError = 'error' in result;
+      const rawText = (result as { __rawText?: string }).__rawText;
+      return {
+        content: [{ type: 'text', text: rawText !== undefined ? rawText : JSON.stringify(result, null, 2) }],
+        isError,
+      };
+    } finally {
+      ctx.release?.(); // a per-call index.db snapshot ends its read transaction (the keeper's checkpoints need that)
     }
-
-    // _indexStatus deliberately dropped: per-call byte savings on hot path; if
-    // the agent needs a stale-snapshot warning it is one query away via GO.
-    void isRebuilding;
-
-    const isError = 'error' in result;
-    const rawText = (result as { __rawText?: string }).__rawText;
-    return {
-      content: [{ type: 'text', text: rawText !== undefined ? rawText : JSON.stringify(result, null, 2) }],
-      isError,
-    };
   });
 }
 
