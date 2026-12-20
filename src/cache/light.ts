@@ -13,6 +13,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { CodebaseIndex, IndexedFile, SymbolKind } from '../types.js';
+import type { CoreFile, BuildFile } from './codec.js';
 import { CONTENT_TOKEN_DF_MIN, CONTENT_TOKEN_DF_MAX } from '../indexer/content-tokens.js';
 
 export class LightAccessError extends Error {
@@ -105,17 +106,20 @@ export function mergeLightInto(full: IndexedFile, light: IndexedFile): IndexedFi
  *  - `ctIndex`: every content token → the eligible files holding it (buildContentTokenPostings' eligibility), in
  *    Map order. Lets a patch keep the df 2–5 postings exact without reading every file's contentTokens.
  *  - `savedFp`: per chunk, the light-field fingerprint at the last load/save (see chunkFingerprint).
- *  - `manifest` + `dir`: where the chunks of the last load/save live, for hydration.
+ *  - `gen`: the index.db generation this index mirrors (a save's, or the one it was loaded from); undefined for a
+ *    build's spill pager. `read` refuses to serve a chunk from any other generation.
+ *  - `read`: the core/build tuples of chunk `n` as last loaded/saved, for hydration (index.db rows for the keeper,
+ *    the spill files for a streamed build).
  */
 export interface Pager {
-  dir: string;
   chunk: number;
   slots: string[];
   order: Map<string, number>;
   nextOrder: number;
   ctIndex: Map<string, string[]>;
   savedFp: string[];
-  manifest: Record<string, { file: string; h: string }>;
+  gen?: number;
+  read(n: number): Promise<{ core: CoreFile[]; build: BuildFile[] }>;
 }
 
 export const pagers = new WeakMap<CodebaseIndex, Pager>();
