@@ -656,6 +656,7 @@ export async function openIndexDbLazy(
         .map(([fs, fsi, fr, ts, tsi, tr, ty, line]): SlimSymbolEdge => [joinRef(fs, fsi, fr), joinRef(ts, tsi, tr), ty as number, line as number])),
     });
     lazyHandles.set(index, h);
+    if (probeVersion !== undefined) trackedOpen.set(dbPath, (trackedOpen.get(dbPath) ?? 0) + 1);
     return { index, gen: meta.gen as number };
   } catch {
     try { db.close(); } catch { /* ignore */ }
@@ -770,6 +771,10 @@ export function pauseLazyIndex(index: CodebaseIndex): void {
 // while its read transaction is open (it stays on its snapshot), which is exactly when a shared snapshot must be
 // checked: a call arriving while another is in flight.
 const probes = new Map<string, { db: NativeDb; ino: number }>();
+// Open tracked snapshots per db path. The probe connection is closed with the last one: an open connection keeps
+// index.db undeletable on Windows (EBUSY on cache cleanup / a rebuild's file swap), and it is re-opened by the next
+// tracked open. A call that races the close just sees `lazyIndexIsCurrent` false and reopens (the safe direction).
+const trackedOpen = new Map<string, number>();
 function probeDataVersion(Db: DbCtor, dbPath: string, ino: number): number {
   let p = probes.get(dbPath);
   if (p && p.ino !== ino) { try { p.db.close(); } catch { /* ignore */ } probes.delete(dbPath); p = undefined; }
@@ -826,4 +831,13 @@ export function closeLazyIndex(index: CodebaseIndex): void {
   h.closed = true;
   if (!h.paused) try { h.db.exec('COMMIT'); } catch { /* ignore */ }
   try { h.db.close(); } catch { /* ignore */ }
+  if (h.version !== undefined) {
+    const left = (trackedOpen.get(h.dbPath) ?? 1) - 1;
+    if (left > 0) trackedOpen.set(h.dbPath, left);
+    else {
+      trackedOpen.delete(h.dbPath);
+      const p = probes.get(h.dbPath);
+      if (p) { try { p.db.close(); } catch { /* ignore */ } probes.delete(h.dbPath); }
+    }
+  }
 }

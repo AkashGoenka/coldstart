@@ -5,6 +5,7 @@ import { describe, it, expect, afterAll } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { buildIndex, makeCacheReader } from '../src/index.js';
 import { saveCachedIndex, loadCachedIndex, getCacheDir, openLazyIndex, updateCachedGitHead } from '../src/cache/disk-cache.js';
 import { pauseLazyIndex, resumeLazyIndex, closeLazyIndex, loadDb, lazyIndexIsCurrent } from '../src/cache/index-db.js';
@@ -128,4 +129,25 @@ describe('head stamp while index.db is write-locked', () => {
     expect(lazy.gitHead).toBe(before);
     closeLazyIndex(lazy);
   }, 30_000);
+});
+
+// Windows cannot delete a file that any connection still has open (EBUSY on cache cleanup, and on a rebuild's swap of
+// index.db). The data_version probe connection used to outlive its snapshots. lsof stands in for that check here.
+const hasLsof = ((): boolean => { try { execFileSync('lsof', ['-v'], { stdio: 'ignore' }); return true; } catch { return false; } })();
+describe.skipIf(!hasLsof)('open connections to index.db', () => {
+  const openCount = (dbFile: string): number => {
+    try { return execFileSync('lsof', ['-p', String(process.pid), '-Fn'], { encoding: 'utf8' }).split('\n').filter((l) => l === `n${fs.realpathSync(dbFile)}`).length; }
+    catch { return 0; }
+  };
+  it('a tracked snapshot and its probe are all closed after the last close', async () => {
+    const { root, base } = await repo('no-open-handles');
+    const dbFile = path.join(getCacheDir(root, base), 'index.db');
+    const a = (await openLazyIndex(root, base, 'gs', { track: true }))!;
+    const b = (await openLazyIndex(root, base, 'gs', { track: true }))!;
+    expect(openCount(dbFile)).toBeGreaterThan(0);
+    closeLazyIndex(a);
+    expect(lazyIndexIsCurrent(b)).toBe(true); // the probe survives while another tracked snapshot is open
+    closeLazyIndex(b);
+    expect(openCount(dbFile)).toBe(0);
+  });
 });
