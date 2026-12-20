@@ -6,6 +6,7 @@ import { foldSep, rankFiles, buildNoteMap } from '../src/server/find.js';
 import { appendRecord } from '../src/kb/raw-log.js';
 import { buildIndex } from '../src/index.js';
 import { saveCachedIndex, loadCachedIndex } from '../src/cache/disk-cache.js';
+import { closeLazyIndex } from '../src/cache/index-db.js';
 import type { CodebaseIndex } from '../src/types.js';
 
 /**
@@ -18,11 +19,15 @@ import type { CodebaseIndex } from '../src/types.js';
  * from the folded name/path/symbol channel.
  */
 let root: string;
+let lazyOpened: CodebaseIndex[] = [];
 
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'coldstart-fold-'));
 });
 afterEach(() => {
+  // the lazy find index holds an open index.db handle; Windows cannot delete the file while it is open
+  for (const ix of lazyOpened) closeLazyIndex(ix);
+  lazyOpened = [];
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -40,7 +45,9 @@ async function indexOf(files: Record<string, string[]>): Promise<CodebaseIndex> 
   }
   const base = path.join(root, '.cache');
   await saveCachedIndex(await buildIndex(root, [], [], true), base);
-  return (await loadCachedIndex(root, base, 'find'))!;
+  const ix = (await loadCachedIndex(root, base, 'find'))!;
+  lazyOpened.push(ix);
+  return ix;
 }
 
 describe('separator folding (name/path/symbol channels)', () => {

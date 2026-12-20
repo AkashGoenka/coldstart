@@ -7,7 +7,7 @@ import { buildIndex } from '../src/index.js';
 import { saveCachedIndex, loadCachedIndex, getCacheDir } from '../src/cache/disk-cache.js';
 import { rankFiles } from '../src/server/find.js';
 import { nativeRank, prestartRank } from '../src/server/native-rank.js';
-import { loadDb, INDEX_DB } from '../src/cache/index-db.js';
+import { loadDb, INDEX_DB, closeLazyIndex } from '../src/cache/index-db.js';
 import type { CodebaseIndex } from '../src/types.js';
 
 /**
@@ -24,10 +24,14 @@ const row = (r: Awaited<ReturnType<typeof rankFiles>>): Row => 'empty' in r
   : { terms: r.terms, ranked: r.ranked.map(([p, s]) => [p, [...s].sort()]) };
 const GOLDEN = path.join(__dirname, 'fixtures/native-rank-fixture-golden.json');
 
+// find loads are lazy: each holds an open index.db handle, which Windows will not let the cleanup delete
+const lazyOpened: CodebaseIndex[] = [];
+
 async function indexed(root: string, base: string): Promise<{ index: CodebaseIndex; cacheDir: string }> {
   await saveCachedIndex(await buildIndex(root, [], [], true), base);
   const index = await loadCachedIndex(root, base, 'find');
   if (!index) throw new Error('cache did not load');
+  lazyOpened.push(index);
   return { index, cacheDir: getCacheDir(root, base) };
 }
 
@@ -36,7 +40,7 @@ const utf16be = (s: string): Buffer => Buffer.from(Buffer.from('﻿' + s, 'utf16
 describe('find ranking (Rust)', () => {
   let tmp: string;
   beforeAll(() => { tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'coldstart-native-rank-')); });
-  afterAll(() => { fs.rmSync(tmp, { recursive: true, force: true }); });
+  afterAll(() => { for (const ix of lazyOpened) closeLazyIndex(ix); fs.rmSync(tmp, { recursive: true, force: true }); });
 
   it('fixture: encodings, case folds, ignores, ties', async () => {
     const root = path.join(tmp, 'fixture');
@@ -91,6 +95,7 @@ describe('find ranking (Rust)', () => {
     const fresh = await rankFiles(oldIndex, root, 'wombatize');
     expect(row(fresh).ranked?.map(([p]) => p)).toEqual(['src/a.ts']); // never a path the loaded index lacks
     const newIndex = (await loadCachedIndex(root, base, 'find'))!;
+    lazyOpened.push(newIndex);
     // a ranking started before the load (prestartRank) is used when its generation matches
     prestartRank(root, cacheDir, 'wombatize');
     expect(row(await rankFiles(newIndex, root, 'wombatize')).ranked?.map(([p]) => p)).toEqual(['src/a.ts', 'src/b.ts']);
