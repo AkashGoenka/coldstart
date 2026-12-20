@@ -12,7 +12,18 @@ import { pauseLazyIndex, resumeLazyIndex, closeLazyIndex, loadDb, lazyIndexIsCur
 import { patchIndex } from '../src/indexer/patch.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-mcp-lazy-'));
-afterAll(() => fs.rmSync(tmp, { recursive: true, force: true }));
+afterAll(() => {
+  // Windows cannot delete an index.db that any connection still holds (EBUSY). macOS can, so check with lsof where it exists:
+  // a test that leaves a snapshot open fails HERE instead of only on Windows CI.
+  let leaked: string[] = [];
+  try {
+    const real = fs.realpathSync(tmp);
+    leaked = execFileSync('lsof', ['-p', String(process.pid), '-Fn'], { encoding: 'utf8' }).split('\n')
+      .filter((l) => l.startsWith(`n${real}`) && l.endsWith('index.db'));
+  } catch { /* no lsof */ }
+  fs.rmSync(tmp, { recursive: true, force: true });
+  expect(leaked).toEqual([]);
+});
 
 async function repo(name: string): Promise<{ root: string; base: string }> {
   const root = path.join(tmp, name);
@@ -83,6 +94,7 @@ describe('MCP cache reader', () => {
     expect(e.index === a.index).toBe(false); // (toBe on the closed index would read its getters)
     expect(e.index.files.get('src/a.ts')!.symbols.map((s) => s.name)).toEqual(['alpha', 'gamma']);
     e.release?.();
+    closeLazyIndex(e.index); // paused is not closed: an open connection blocks the Windows cleanup of index.db
   });
 });
 
