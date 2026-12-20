@@ -109,6 +109,7 @@ describe('MCP cache reader, overlapping calls', () => {
     const [[busy]] = w.query('PRAGMA wal_checkpoint(TRUNCATE)');
     w.close();
     expect(busy).toBe(0); // no read transaction left behind
+    closeLazyIndex(again.index); // the live snapshot is only paused, its connection still open (Windows cannot delete the db)
   });
 });
 
