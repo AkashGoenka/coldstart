@@ -145,8 +145,8 @@ export async function ensureSketches(index: CodebaseIndex, baseCacheDir?: string
 
 /** A streamed save (the keeper's build child, streamBuildAndSave in src/index.ts): the index is paged over its spill
  *  (spillChunks + pageOverSpill) and the build finishes each chunk while the save holds it. `onChunk` gets the
- *  chunk's files, full, in table order; `afterChunks` runs once every chunk is written, before the graph and
- *  callgraph segments are encoded (so it can finalize postings; symbol edges are complete by then). */
+ *  chunk's files, full, in table order; `afterChunks` runs once every chunk is written, before the graph (edges,
+ *  adjacency, postings) and the call edges are encoded (so it can finalize postings; symbol edges are complete). */
 export interface SaveStream {
   onChunk(files: IndexedFile[]): void;
   afterChunks(): void;
@@ -356,8 +356,8 @@ export async function saveCachedIndex(
     throw e;
   }
 
-  // Sweep AFTER the commit: drop every generation file the new manifest does not need (sketches: this gen and the
-  // previous), plus anything an older cache format left behind (gz segments, fingerprints.json, tmp files).
+  // Sweep AFTER the commit: drop sketches older than the previous generation, plus anything an older cache format
+  // left behind (gz segments, fingerprints.json, tmp files).
   // keeper-state.json, repair.jsonl, kb-notes.json, cochange.json, index.db(-wal/-shm) and meta.json never match.
   const keep = new Set<string>([`g${gen}-sketches.jsonl`, `g${gen - 1}-sketches.jsonl`]);
   try {
@@ -403,13 +403,10 @@ export async function loadCachedIndex(
   rootDir: string,
   baseCacheDir?: string,
   profile: LoadProfile = 'full',
-  /** false: decode the whole db even for find/gs. A lazy index holds a read transaction until closeLazyIndex, so a
-   *  long-lived reader (the MCP server) must not hold one open between calls. */
-  lazy = true,
 ): Promise<CodebaseIndex | null> {
   const dir = getCacheDir(rootDir, baseCacheDir);
-  // find/gs read index.db lazily (only the rows a page touches)
-  if (lazy && (profile === 'find' || profile === 'gs')) return openLazyIndex(rootDir, baseCacheDir, profile);
+  // find/gs read index.db lazily (only the rows a page touches); 'full' decodes it all
+  if (profile === 'find' || profile === 'gs') return openLazyIndex(rootDir, baseCacheDir, profile);
   const loaded = await loadIndexDbGen(dir);
   if (!loaded) return null;
   cacheSource.set(loaded.index, { dir, gen: loaded.gen });

@@ -213,7 +213,7 @@ export async function runStatus(): Promise<void> {
 
   // Per-root keeper activity: why the index is (or isn't) fresh, without
   // digging through the daemon log. Sourced from keeper-state.json +
-  // repair.jsonl beside the cache segments.
+  // repair.jsonl beside index.db.
   const slowNote = (f: Inflight): string => {
     const ms = slowFileMs(f);
     return ms === null ? '' : ` — SLOW: ${Math.round(ms / 1000)}s on this one file`;

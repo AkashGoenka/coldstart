@@ -12,7 +12,7 @@ import {
   updateKeeperState, readKeeperState, appendRepairLog, readRepairTail,
   keeperStatePath, repairLogPath,
 } from '../src/keeper-state.js';
-import { patchThreshold } from '../src/constants.js';
+import { patchThreshold, CACHE_VERSION } from '../src/constants.js';
 import {
   waitForKeeperCache, waitForCacheHead,
 } from '../src/keeper.js';
@@ -550,10 +550,23 @@ describe('keeper waits', () => {
   it('waitForKeeperCache: meta.json exists immediately → "ready"', async () => {
     const metaDir = getCacheDir(testRoot, cacheDir);
     fs.mkdirSync(metaDir, { recursive: true });
-    fs.writeFileSync(path.join(metaDir, 'meta.json'), '{}');
+    fs.writeFileSync(path.join(metaDir, 'meta.json'), JSON.stringify({ version: CACHE_VERSION }));
 
     const result = await waitForKeeperCache(testRoot, cacheDir, 5000);
     expect(result).toBe('ready');
+  });
+
+  it('waitForKeeperCache: a meta.json of an OLDER cache format is not ready — wait for the keeper\'s rebuild', async () => {
+    // Every user's cache right after a CACHE_VERSION bump. Calling it ready made the reader fail its loads and build
+    // the whole index in-process beside the keeper's own build, printing "no keeper available" (~1 GB on JMRI).
+    const metaDir = getCacheDir(testRoot, cacheDir);
+    fs.mkdirSync(metaDir, { recursive: true });
+    fs.writeFileSync(path.join(metaDir, 'meta.json'), JSON.stringify({ version: '20.0.0', gen: 7 }));
+    const started = Date.now();
+    const promise = waitForKeeperCache(testRoot, cacheDir, 2500);
+    setTimeout(() => fs.writeFileSync(path.join(metaDir, 'meta.json'), JSON.stringify({ version: CACHE_VERSION, gen: 1 })), 600);
+    expect(await promise).toBe('ready');
+    expect(Date.now() - started).toBeGreaterThanOrEqual(550);
   });
 
   it('waitForKeeperCache: no keeper + no meta after grace → "no-keeper"', async () => {
@@ -799,7 +812,7 @@ describe('disk-cache generations', () => {
     db.close();
     expect(await loadCachedIndex(testRoot, cacheDir, 'full')).toBeNull();
     expect(await loadCachedIndex(testRoot, cacheDir, 'find')).toBeNull();
-    expect(await loadCachedIndex(testRoot, cacheDir, 'gs', false)).toBeNull();
+    expect(await loadCachedIndex(testRoot, cacheDir, 'gs')).toBeNull();
   });
 
   it('load after each save returns latest data', async () => {

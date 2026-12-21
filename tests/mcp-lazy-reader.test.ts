@@ -98,6 +98,25 @@ describe('MCP cache reader', () => {
   });
 });
 
+describe('MCP cache reader, no cache and no keeper', () => {
+  it('builds once, saves, and serves a lazy snapshot of the new index.db — never a resident index', async () => {
+    const root = path.join(tmp, 'nokeeper');
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src/a.ts'), 'export function alpha(): number { return 1; }\n');
+    const base = path.join(tmp, 'nokeeper-cache');
+    const read = makeCacheReader(root, base, true);
+    const ctx = await read(); // waits out the 3 s keeper grace, then builds in-process
+    expect(fs.existsSync(path.join(getCacheDir(root, base), 'index.db'))).toBe(true);
+    expect(typeof ctx.release).toBe('function'); // only a lazy snapshot has a release
+    expect(ctx.index.files.get('src/a.ts')!.symbols.map((s) => s.name)).toEqual(['alpha']);
+    ctx.release!();
+    const again = await read(); // served from the db, no second build
+    expect(again.index === ctx.index).toBe(true);
+    again.release!();
+    closeLazyIndex(again.index);
+  }, 30_000);
+});
+
 // Found by an adversarial pass (2026-12-12): a call arriving while another is in flight used to share the in-flight
 // snapshot WITHOUT a freshness check, so with overlapping calls a keeper save never reached new calls.
 describe('MCP cache reader, overlapping calls', () => {

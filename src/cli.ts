@@ -127,7 +127,7 @@ export async function getIndex(
   err('[coldstart] no cache yet — waiting for the keeper build (run `coldstart index` to prep manually)');
   const wait = await waitForKeeperCache(root, cacheDir, 180_000, err);
   if (wait === 'ready') {
-    // The save is segment-wise; tolerate a beat between meta and segments.
+    // meta.json commits after index.db, so this should open first time; a few retries cover a transient open error.
     for (let attempt = 0; attempt < 3; attempt++) {
       index = await loadCachedIndex(root, cacheDir, profile);
       if (index) {

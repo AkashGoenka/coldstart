@@ -1,6 +1,6 @@
 // gs over the lazy index.db reader when an indexed path contains '#'. Symbol ids are `path#name`, and the save resolves
 // an id by splitting at its FIRST '#', so with such a path the "edges into file F = rows with slot F" shortcut is not
-// exact: lazyCallEdges must decline (null) and gs falls back to scanning symbolEdges — pages equal the gz index's.
+// exact: lazyCallEdges must decline (null) and gs falls back to scanning symbolEdges — pages equal the fully decoded index's.
 import { describe, it, expect, afterAll } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -24,13 +24,13 @@ describe('gs on a lazy index with a "#" in a path', () => {
     const base = path.join(tmp, 'cache');
     await saveCachedIndex(await buildIndex(root, [], [], true), base);
 
-    const gz = (await loadCachedIndex(root, base, 'gs', false))!;
+    const full = (await loadCachedIndex(root, base, 'full'))!;
     const lazy = (await openIndexDbLazy(getCacheDir(root, base), 'gs'))!.index;
     expect(lazyCallEdges(lazy)).toBeNull();
-    for (const id of gz.files.keys()) {
-      for (const args of [{ file_path: id }, { file_path: id, view: 'callers' as const }, { file_path: id, symbol: gz.files.get(id)!.symbols[0]?.name ?? 'x' }]) {
+    for (const id of full.files.keys()) {
+      for (const args of [{ file_path: id }, { file_path: id, view: 'callers' as const }, { file_path: id, symbol: full.files.get(id)!.symbols[0]?.name ?? 'x' }]) {
         expect(JSON.stringify(handleGetStructure(lazy, args, null)), `${id} ${JSON.stringify(args)}`)
-          .toBe(JSON.stringify(handleGetStructure(gz, args, null)));
+          .toBe(JSON.stringify(handleGetStructure(full, args, null)));
       }
     }
     // the page that matters: a.ts's caller list must not pick up calls to a#b.ts's symbols, and vice versa

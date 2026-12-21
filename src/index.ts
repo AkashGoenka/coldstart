@@ -23,7 +23,7 @@
 import '../hooks/regex-engine.mjs';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { statSync, rmSync } from 'node:fs';
+import { rmSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { walkDirectory } from './indexer/walker.js';
 import { parseFile, buildFileId, reportParseTimeout } from './indexer/parser.js';
@@ -877,25 +877,21 @@ async function runKeeper(
 }
 
 // ---------------------------------------------------------------------------
-// A disk-cache reader for the long-lived MCP server. Each tool call opens its
-// own lazy snapshot of index.db (rows read on demand) and releases it when the
-// call is done, so the server holds a connection, not the index (~415 MB on
-// JMRI as a resident gz decode), and every call sees the keeper's latest save.
-// No index.db yet (a keeper of an older build) → the resident gz index, reloaded
-// when the cache file's mtime advances. Either way the server has no watcher of
-// its own — the keeper is the single freshness authority.
+// A disk-cache reader for the long-lived MCP server. Every tool call is served
+// from a lazy snapshot of index.db (rows read on demand), so the server holds a
+// connection, not the index (~415 MB on JMRI decoded), and every call sees the
+// keeper's latest save. No index.db of this format yet → wait for the keeper's
+// first save; no keeper at all → build in-process once, save, serve from the db.
+// The server has no watcher of its own — the keeper is the single freshness
+// authority.
 // ---------------------------------------------------------------------------
 export function makeCacheReader(
   finalRoot: string,
   cacheDir: string | undefined,
   quiet: boolean,
 ): () => Promise<IndexContext> {
-  let cached: CodebaseIndex | null = null;
-  let lastMtimeMs = 0;
-  const metaPath = join(getCacheDir(finalRoot, cacheDir), 'meta.json');
-  const currentMtime = (): number => {
-    try { return statSync(metaPath).mtimeMs; } catch { return 0; }
-  };
+  // Only when the no-keeper build could not be saved: then that in-memory index is all there is.
+  let unsaved: CodebaseIndex | null = null;
   // One lazy index shared by the calls in flight, handed to a new call only while it is CURRENT (lazyIndexIsCurrent:
   // nothing committed since its snapshot began) — otherwise the new call gets a fresh one and the old one closes when
   // its own last call ends. Between calls the live one is paused (no read transaction) and resumed only if still
@@ -930,48 +926,38 @@ export function makeCacheReader(
       if (!(await opening)) return null;
     }
   };
+  const serve = (lazy: CodebaseIndex): IndexContext => {
+    unsaved = null; // a db exists now: the keeper (or our own save) took over
+    let done = false;
+    return {
+      index: lazy, isRebuilding: false,
+      release: () => { if (done) return; done = true; endUse(lazy); },
+    };
+  };
   return async () => {
     const lazy = await acquireLazy();
-    if (lazy) {
-      cached = null; // a resident gz index from before the first index.db save is no longer needed
-      let done = false;
-      return {
-        index: lazy, isRebuilding: false,
-        release: () => { if (done) return; done = true; endUse(lazy); },
-      };
-    }
-    const m = currentMtime();
-    if (!cached || (m > 0 && m > lastMtimeMs)) {
-      // 'gs' profile: everything the MCP tools (find/gs/kb_search) read, without
-      // the keeper-only build segment. The keeper is the only 'full' loader.
-      const fresh = await loadCachedIndex(finalRoot, cacheDir, 'gs', false);
-      if (fresh) {
-        cached = fresh;
-        lastMtimeMs = m;
-      } else if (!cached) {
-        // No cache yet (keeper still building its first index). Readers never
-        // build (B4) — wait for the keeper's first save; in-process build only
-        // if no keeper exists at all.
-        const wait = await waitForKeeperCache(finalRoot, cacheDir, 180_000,
-          (msg) => log(quiet, msg));
-        if (wait === 'ready') {
-          for (let attempt = 0; attempt < 3 && !cached; attempt++) {
-            cached = await loadCachedIndex(finalRoot, cacheDir, 'gs', false);
-            if (!cached) await new Promise((r) => setTimeout(r, 500));
-          }
-        }
-        if (!cached) {
-          if (wait === 'timeout') {
-            throw new Error('coldstart: the keeper is still building the index for this repo — retry in a minute');
-          }
-          log(quiet, '[coldstart] no keeper available — building in-process (one-off)');
-          cached = await buildIndex(finalRoot, [], [], quiet);
-          try { await saveCachedIndex(cached, cacheDir); } catch { /* ignore */ }
-        }
-        lastMtimeMs = currentMtime();
+    if (lazy) return serve(lazy);
+    if (unsaved) return { index: unsaved, isRebuilding: false };
+    // No cache of this format yet (keeper still building its first index). Readers never build (B4) — wait for the
+    // keeper's first save; in-process build only if no keeper exists at all.
+    const wait = await waitForKeeperCache(finalRoot, cacheDir, 180_000, (msg) => log(quiet, msg));
+    if (wait === 'ready') {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const ix = await acquireLazy();
+        if (ix) return serve(ix);
+        await new Promise((r) => setTimeout(r, 500));
       }
     }
-    return { index: cached!, isRebuilding: false };
+    if (wait === 'timeout') {
+      throw new Error('coldstart: the keeper is still building the index for this repo — retry in a minute');
+    }
+    log(quiet, '[coldstart] no keeper available — building in-process (one-off)');
+    const built = await buildIndex(finalRoot, [], [], quiet);
+    try { await saveCachedIndex(built, cacheDir); } catch { /* served from memory below */ }
+    const ix = await acquireLazy();
+    if (ix) return serve(ix);
+    unsaved = built;
+    return { index: built, isRebuilding: false };
   };
 }
 

@@ -9,7 +9,7 @@
  * one already runs.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   readLock,
@@ -20,6 +20,7 @@ import {
   tryAcquireSpawnLock,
 } from './daemon-lock.js';
 import { getCacheDir } from './cache/disk-cache.js';
+import { CACHE_VERSION } from './constants.js';
 import { readKeeperState } from './keeper-state.js';
 import { readInflight, slowFileMs } from './inflight.js';
 import type { Inflight } from './inflight.js';
@@ -120,10 +121,16 @@ export async function waitForKeeperCache(
   note?: (msg: string) => void,
 ): Promise<CacheWait> {
   const meta = metaPath(rootDir, cacheDir);
+  // Ready = a cache of THIS format. A meta.json from an older format (every user's cache right after a CACHE_VERSION
+  // bump) is a miss the keeper is rebuilding: calling it ready made the reader fail its loads and build the whole
+  // index in-process next to the keeper's own build (~1 GB on JMRI), printing "no keeper available".
+  const ready = (): boolean => {
+    try { return (JSON.parse(readFileSync(meta, 'utf8')) as { version?: string }).version === CACHE_VERSION; } catch { return false; }
+  };
   const start = Date.now();
   let lastNote = start;
   while (Date.now() - start < timeoutMs) {
-    if (existsSync(meta)) return 'ready';
+    if (ready()) return 'ready';
     if (Date.now() - start > 3_000) {
       const lock = await readLock(rootDir);
       if (!lock || !isDaemonAlive(lock.pid)) return 'no-keeper';
@@ -134,7 +141,7 @@ export async function waitForKeeperCache(
     }
     await sleep(250);
   }
-  return existsSync(meta) ? 'ready' : 'timeout';
+  return ready() ? 'ready' : 'timeout';
 }
 
 export type HeadWait = 'caught-up' | 'rebuilding' | 'timeout';

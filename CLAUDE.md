@@ -35,7 +35,8 @@ Key files:
 - `src/status.ts` / `src/restart.ts` — keeper liveness/freshness + lifecycle control
 - `src/init.ts` / `src/unwire.ts` — wire / unwire a repo for Claude Code, Codex, Cursor, Other
 - `src/indexer/extractors/parser-factory.ts` — wasm-only parser factory (`makeParser` + `ensureParsersReady`)
-- `src/cache/disk-cache.ts` — on-disk cache v19 (consumer-scoped gzipped segments behind a manifest in meta.json, compare-don't-track saves, generations, load profiles, NO TTL)
+- `src/cache/disk-cache.ts` — on-disk cache v21: save (compare-don't-track, one transaction), load profiles (lazy find/gs, full, the keeper's paged load), NO TTL
+- `src/cache/index-db.ts` — index.db (SQLite, the only store; meta.json is just a commit marker): schema, writer, lazy readers, the build child's spill
 - `src/keeper-state.ts` — keeper-state.json + repair.jsonl (observability beside the cache)
 - `src/kb/` — notebook: store / raw-log / fold / render / search / write / freshness / notes-index / lint / repair / cli
 - `src/retrieve/` — the retrieval engine (`index.ts`: ranks notes + files for any text) and the recall decision matrix (`recall.ts` decide)

@@ -1,11 +1,11 @@
 /**
- * The index as ONE SQLite file, `index.db` beside the gz segments (SQLite storage track, step A: written on every
- * save, read only by tests until the readers move over). The engine is the SQLite bundled into the native module
+ * The index as ONE SQLite file, `index.db` — the only store of the index since cache v21. The engine is the SQLite
+ * bundled into the native module
  * (crates/find/src/db.rs): the find ranker reads the same file through it, and two SQLite copies in one process drop
  * each other's POSIX locks.
  *
- * It holds exactly what the gz cache holds, in the same encodings (codec.ts), so `loadIndexDb` decodes to the same
- * CodebaseIndex as `loadCachedIndex(…, 'full')` (tests/index-db.test.ts):
+ * It stores the codec.ts encodings, so `loadIndexDb` decodes back to exactly the CodebaseIndex that was saved
+ * (tests/paged-index.test.ts, tests/stream-build.test.ts):
  *
  *   meta        version, gen, rootDir, gitHead, fileCount, timestamp, slots (file-table length incl. '' holes)
  *   files       one row per non-empty slot: light columns, symbols / contentTokens / build entry as JSON, fingerprint
@@ -15,7 +15,7 @@
  *               with the same source file; a run's position is a REAL `seq`, so a run can be put between two others
  *   blobs       content-token postings (one JSON value; phase 2 makes it a table)
  *
- * Compare, don't track (like the gz save): every save compares what memory holds with what the db holds and writes
+ * Compare, don't track: every save compares what memory holds with what the db holds and writes
  * only rows that differ — per file by a row hash, per edge run by (source file, hash) in order. Nothing records what
  * changed. A save is one transaction, so a reader sees the previous save or this one, never a mix.
  */

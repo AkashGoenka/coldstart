@@ -1,5 +1,5 @@
 /**
- * Keeper observability — two small files beside the cache segments:
+ * Keeper observability — two small files beside index.db in the cache dir:
  *
  *   keeper-state.json  — last reconcile / patch / rebuild / save, one record,
  *                        overwritten in place (atomic). `coldstart status`
@@ -11,9 +11,9 @@
  *                        every hour shows up here even if each individual
  *                        log rotated away.
  *
- * Neither filename matches saveCachedIndex's cleanup sweep (index.json,
- * graph.json, files-*, *.gz, *.gz.tmp, fingerprints.json) — same survival
- * reasoning as kb-notes.json.
+ * Neither filename matches saveCachedIndex's cleanup sweep (old-format
+ * leftovers: *.gz, *.gz.tmp, fingerprints.json, stale g<N>- files) — same
+ * survival reasoning as kb-notes.json.
  */
 import { readFileSync, statSync } from 'node:fs';
 import { writeFile, rename, mkdir, appendFile, rm } from 'node:fs/promises';
