@@ -27,6 +27,7 @@ const CASES: [string, string[]][] = [
   ['\\w+Store\\s*=\\s*\\{', ['Store']],
   ['handle[A-Z]\\w+Click{1,3}$', ['handle', 'Click']],
   ['[[:space:]]*grep[Ss]chema', ['grep', 'chema']],
+  ['\\[multi-file\\]', ['multi-file']],
   ['plain identifiers stay', ['plain', 'identifiers', 'stay']],
 ];
 

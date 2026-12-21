@@ -138,14 +138,14 @@ fn js_ws(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
         | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
 }
-/// find.ts REGEX_ESCAPE_RE: `\` + one of bBwWsSdDnrtAzZ, or a lone `\`, becomes one space (left to right).
+/// find.ts REGEX_ESCAPE_RE: `\` + one of bBwWsSdDnrtAzZ[] (an escaped bracket is literal, never a bracket expression), or a lone `\`, becomes one space.
 fn strip_regex_escapes(raw: &str) -> String {
     let mut s = String::with_capacity(raw.len());
     let mut it = raw.chars().peekable();
     while let Some(c) = it.next() {
         if c == '\\' {
             if let Some(&n) = it.peek() {
-                if matches!(n, 'b' | 'B' | 'w' | 'W' | 's' | 'S' | 'd' | 'D' | 'n' | 'r' | 't' | 'A' | 'z' | 'Z') { it.next(); }
+                if matches!(n, 'b' | 'B' | 'w' | 'W' | 's' | 'S' | 'd' | 'D' | 'n' | 'r' | 't' | 'A' | 'z' | 'Z' | '[' | ']') { it.next(); }
             }
             s.push(' ');
         } else { s.push(c); }

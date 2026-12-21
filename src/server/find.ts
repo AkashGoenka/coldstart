@@ -140,10 +140,10 @@ export function foldSep(s: string): string {
   return s.replace(/[-_]/g, '');
 }
 
-/** Regex escapes in a grep-style query: a class/anchor escape (`\b` `\w` `\s` `\d` …) or any other backslash.
+/** Regex escapes in a grep-style query: a class/anchor escape (`\b` `\w` `\s` `\d` …), an escaped bracket (literal, so not a bracket expression), or any other backslash.
  *  Replaced by a space so `a\|b`, `\bSCHEMA\b`, `json\.gz` keep their identifiers. Mirrored in crates/find
  *  (strip_regex_escapes) and hooks/canonical-find-key.mjs. */
-export const REGEX_ESCAPE_RE = /\\[bBwWsSdDnrtAzZ]|\\/g;
+export const REGEX_ESCAPE_RE = /\\[bBwWsSdDnrtAzZ[\]]|\\/g;
 /** A bracket expression (`[A-Z]`, `[[:space:]`) matches one character, never an identifier: dropped after escapes. */
 export const BRACKET_EXPR_RE = /\[[^\]]*\]/g;
 

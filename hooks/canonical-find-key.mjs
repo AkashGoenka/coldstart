@@ -18,7 +18,7 @@
 const FIND_RE = /coldstart\s+find\b|index\.js\s+find\b/;
 const TERM_SPLIT_RE = /[\s[\]|,()'".^$?*+{}]+/;
 // find.ts REGEX_ESCAPE_RE: grep-style escapes (`\|` `\b` `\.`) separate terms.
-const REGEX_ESCAPE_RE = /\\[bBwWsSdDnrtAzZ]|\\/g;
+const REGEX_ESCAPE_RE = /\\[bBwWsSdDnrtAzZ[\]]|\\/g;
 const BRACKET_EXPR_RE = /\[[^\]]*\]/g;
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 const FLAGS_WITH_VALUE = new Set(["--path", "--max", "-p", "-m"]);
