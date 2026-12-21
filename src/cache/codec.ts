@@ -1,6 +1,6 @@
 /**
- * The cache's per-file and per-edge encodings, shared by the gz segments (disk-cache.ts) and the SQLite store
- * (index-db.ts) so both write and read exactly the same tuples. Moved here unchanged from disk-cache.ts.
+ * The cache's per-file and per-edge encodings: the tuples saveCachedIndex (disk-cache.ts) encodes, index.db
+ * (index-db.ts) stores, and the build child's spill parks.
  */
 import { sep } from 'node:path';
 import type {

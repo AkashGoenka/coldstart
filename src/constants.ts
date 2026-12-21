@@ -144,7 +144,9 @@ export function isUnderExcludedDir(relPath: string): boolean {
 // 18.3.0: C++ indexes inside include guards / #if branches, drops forward declarations,
 // names out-of-line `Svc::m` by its class, and maps calls through a header to the .cpp
 // definition (new per-file field `cppDeclarations`, carried in the build segment extras).
-export const CACHE_VERSION = "20.0.0";
+// 21.0.0: index.db (SQLite) is the ONLY store — the gz segments, manifest and fingerprints.json are gone and
+// meta.json is a small commit marker (version, gen, gitHead, counts). An older cache is a miss: the keeper rebuilds.
+export const CACHE_VERSION = "21.0.0";
 
 // Incremental patch threshold: if <= this many files changed, patch in place.
 // Above this, trigger a full rebuild. Relative to repo size — patching is

@@ -7,16 +7,16 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import * as zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { buildIndex } from '../src/index.js';
 import {
   saveCachedIndex, loadCachedIndex, loadCachedIndexPaged, getCacheDir, setChunkSizeForTests,
 } from '../src/cache/disk-cache.js';
 import { isLight, LightAccessError } from '../src/cache/light.js';
-import { loadIndexDb, openIndexDbLazy, importEdgesFrom, closeLazyIndex, lazyCallEdges } from '../src/cache/index-db.js';
+import { loadDb, loadIndexDb, openIndexDbLazy, importEdgesFrom, closeLazyIndex, lazyCallEdges } from '../src/cache/index-db.js';
 import { handleGetStructure } from '../src/server/tools.js';
-import type { SymbolEdge } from '../src/types.js';
+import type { SymbolEdge, IndexedFile } from '../src/types.js';
+import { encodeFile, decodeFile } from '../src/cache/codec.js';
 import { patchIndex } from '../src/indexer/patch.js';
 import { lintIndexInvariants } from '../src/indexer/invariants.js';
 import { nativeRank } from '../src/server/native-rank.js';
@@ -33,15 +33,33 @@ const dump = (ix: CodebaseIndex | null): string => {
     (_k, v) => (v instanceof Map ? [...v] : v),
   );
 };
-const table = (root: string, base: string): string[] => {
-  const dir = getCacheDir(root, base);
-  const meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')) as { segments: Record<string, { file: string }> };
-  return (JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(dir, meta.segments['table.json.gz'].file))).toString()) as { paths: string[] }).paths;
+/** The file table as index.db stores it: path by slot, '' for a deleted slot. */
+const table = async (root: string, base: string): Promise<string[]> => {
+  const Db = await loadDb();
+  const db = new Db(path.join(getCacheDir(root, base), 'index.db'), true);
+  try {
+    const slots = JSON.parse(db.query("SELECT v FROM meta WHERE k = 'slots'")[0][0] as string) as number;
+    const out: string[] = new Array<string>(slots).fill('');
+    for (const [slot, p] of db.query('SELECT slot, path FROM files')) out[slot as number] = p as string;
+    return out;
+  } finally { db.close(); }
 };
 
 let tmp: string;
 beforeAll(() => { tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cs-paged-')); setChunkSizeForTests(3); });
 afterAll(() => { setChunkSizeForTests(512); fs.rmSync(tmp, { recursive: true, force: true }); });
+
+/** What a 'gs'-profile read of an index holds: every file as its core tuple only (no build fields, no fingerprints),
+ *  in the key order a loader produces — the reference the lazy index over index.db must equal. */
+function slimGs(full: CodebaseIndex): CodebaseIndex {
+  const files = new Map<string, IndexedFile>();
+  for (const [id, f] of full.files) files.set(id, decodeFile(id, full.rootDir, encodeFile(f)[0], undefined, undefined));
+  return {
+    rootDir: full.rootDir, indexedAt: full.indexedAt, gitHead: full.gitHead, files, edges: full.edges,
+    outEdges: full.outEdges, inEdges: full.inEdges, contentTokenPostings: full.contentTokenPostings,
+    symbolEdges: full.symbolEdges, profile: 'gs',
+  } as CodebaseIndex;
+}
 
 describe('paged keeper index = full index, after every edit', () => {
   for (const fx of FIXTURES) {
@@ -97,12 +115,12 @@ describe('paged keeper index = full index, after every edit', () => {
         await saveCachedIndex(P, pagedBase);
         const fromPaged = await loadCachedIndex(root, pagedBase, 'full');
         expect(dump(fromPaged), `${fx} ${st.name}`).toBe(dump(await loadCachedIndex(root, fullBase, 'full')));
-        // index.db (written by the same saves) decodes to exactly what the gz cache decodes to, paged and full
+        // a paged save and a full save of the same edits write a db that decodes to the same index, and the paged load agrees
         expect(dump(await loadIndexDb(getCacheDir(root, pagedBase))), `${fx} ${st.name}: paged index.db`).toBe(dump(fromPaged));
         expect(dump(await loadIndexDb(getCacheDir(root, fullBase))), `${fx} ${st.name}: full index.db`)
           .toBe(dump(await loadCachedIndex(root, fullBase, 'full')));
-        // find's lazy index over index.db = the gz 'gs' decode minus symbol edges, read key by key AND by iteration
-        const gz = (await loadCachedIndex(root, pagedBase, 'gs', false))!;
+        // find's lazy index over index.db = the 'gs' view of the full decode minus symbol edges, read key by key AND by iteration
+        const gz = slimGs((await loadCachedIndex(root, pagedBase, 'full'))!);
         const lazy = (await openIndexDbLazy(getCacheDir(root, pagedBase), 'find'))!.index;
         for (const id of gz.files.keys()) {
           expect(JSON.stringify(lazy.files.get(id)), `${fx} ${st.name}: lazy get ${id}`).toBe(JSON.stringify(gz.files.get(id)));
@@ -142,7 +160,7 @@ describe('paged keeper index = full index, after every edit', () => {
       }
 
       // The delete left an empty slot (no renumbering) and the re-added file was appended, not put back.
-      const slots = table(root, pagedBase);
+      const slots = await table(root, pagedBase);
       expect(slots).toContain('');
       expect(slots.indexOf(readd)).toBe(slots.length - 1);
 

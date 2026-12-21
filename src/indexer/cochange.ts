@@ -214,7 +214,7 @@ export function coChangePath(rootDir: string, baseCacheDir?: string): string {
 }
 
 /** Atomic write (temp + rename) — a reader never sees a half-written file.
- *  Plain JSON, not .gz: `saveCachedIndex` sweeps *.gz on every save. */
+ *  Plain JSON, not .gz: `saveCachedIndex` sweeps old-format *.gz leftovers on every save. */
 export async function saveCoChange(rootDir: string, data: CoChangeIndex, baseCacheDir?: string): Promise<void> {
   const path = coChangePath(rootDir, baseCacheDir);
   await mkdir(dirname(path), { recursive: true });

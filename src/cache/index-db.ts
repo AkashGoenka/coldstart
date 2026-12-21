@@ -1,11 +1,11 @@
 /**
- * The index as ONE SQLite file, `index.db` beside the gz segments (SQLite storage track, step A: written on every
- * save, read only by tests until the readers move over). The engine is the SQLite bundled into the native module
+ * The index as ONE SQLite file, `index.db` — the only store of the index since cache v21. The engine is the SQLite
+ * bundled into the native module
  * (crates/find/src/db.rs): the find ranker reads the same file through it, and two SQLite copies in one process drop
  * each other's POSIX locks.
  *
- * It holds exactly what the gz cache holds, in the same encodings (codec.ts), so `loadIndexDb` decodes to the same
- * CodebaseIndex as `loadCachedIndex(…, 'full')` (tests/index-db.test.ts):
+ * It stores the codec.ts encodings, so `loadIndexDb` decodes back to exactly the CodebaseIndex that was saved
+ * (tests/paged-index.test.ts, tests/stream-build.test.ts):
  *
  *   meta        version, gen, rootDir, gitHead, fileCount, timestamp, slots (file-table length incl. '' holes)
  *   files       one row per non-empty slot: light columns, symbols / contentTokens / build entry as JSON, fingerprint
@@ -15,7 +15,7 @@
  *               with the same source file; a run's position is a REAL `seq`, so a run can be put between two others
  *   blobs       content-token postings (one JSON value; phase 2 makes it a table)
  *
- * Compare, don't track (like the gz save): every save compares what memory holds with what the db holds and writes
+ * Compare, don't track: every save compares what memory holds with what the db holds and writes
  * only rows that differ — per file by a row hash, per edge run by (source file, hash) in order. Nothing records what
  * changed. A save is one transaction, so a reader sees the previous save or this one, never a mix.
  */
@@ -25,7 +25,7 @@ import { join } from 'node:path';
 import { CACHE_VERSION } from '../constants.js';
 import type { CodebaseIndex, IndexedFile, SymbolEdge } from '../types.js';
 import {
-  decodeFile, decodeGraph, decodeSymbolEdges,
+  decodeFile, decodeGraph, decodeSymbolEdges, EMPTY_CORE, EMPTY_BUILD,
   type CoreFile, type BuildFile, type CoreEdge, type SlimSymbolEdge, type SymRef, type GraphSeg,
 } from './codec.js';
 
@@ -130,39 +130,44 @@ function joinRef(slot: Val, si: Val, raw: Val): SymRef {
 interface StoredFile { path: string; h: string; mtime: number; size: number }
 
 /**
- * One save's writes, inside one transaction. Created by `openIndexDbWriter`, which also says whether the db holds
- * exactly the previous gz generation (`inSync`): only then may the save leave a reused chunk's rows alone.
- * Any failure rolls back and turns the writer into a no-op (logged): the gz cache is still the source of truth in
- * step A, and the next save finds the db out of sync and writes every row.
+ * One save's writes, inside one transaction. Created by `IndexDbWriter.open`, which also reports the generation the
+ * db holds (`storedGen`): only a save of memory that mirrors exactly that generation (`inSync`) may leave a reused
+ * chunk's rows alone. index.db is the only store: any failure rolls back and THROWS, so the save fails and the
+ * keeper retries — nothing is half-written.
  */
 export class IndexDbWriter {
   private failed = false;
   private stored = new Map<number, StoredFile>();
   private written = new Set<number>();
 
-  private constructor(private db: NativeDb, readonly inSync: boolean) {}
+  private constructor(private db: NativeDb, readonly storedGen: number | undefined) {}
 
-  static async open(dir: string, prevGen: number | undefined): Promise<IndexDbWriter | null> {
+  /** The db holds exactly generation `gen` (the one the saved memory was loaded from or last saved as). */
+  inSync(gen: number | undefined): boolean { return gen !== undefined && this.storedGen === gen; }
+
+  static async open(dir: string): Promise<IndexDbWriter> {
     let db: NativeDb | null = null;
     try {
       db = openDb(await loadDb(), dir, false);
       db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL');
+      // Write lock FIRST, then read the stored generation: read before the lock, another writer's commit could land
+      // in between and `storedGen` would describe rows this save then compares against.
+      db.exec('BEGIN IMMEDIATE');
       let meta = readMeta(db);
       if (meta.schema !== SCHEMA_VERSION || meta.version !== CACHE_VERSION) {
         db.exec(TABLES.map((t) => `DROP TABLE IF EXISTS ${t};`).join(''));
         meta = {};
       }
       db.exec(SCHEMA);
-      const w = new IndexDbWriter(db, prevGen !== undefined && meta.gen === prevGen);
-      db.exec('BEGIN IMMEDIATE');
+      const w = new IndexDbWriter(db, typeof meta.gen === 'number' ? meta.gen : undefined);
       for (const [slot, path, h, mtime, size] of db.query('SELECT slot, path, h, mtime, size FROM files')) {
         w.stored.set(slot as number, { path: path as string, h: h as string, mtime: mtime as number, size: size as number });
       }
       return w;
     } catch (e) {
-      logFail(e);
+      try { db?.exec('ROLLBACK'); } catch { /* not in a transaction */ }
       try { db?.close(); } catch { /* ignore */ }
-      return null;
+      throw e;
     }
   }
 
@@ -170,9 +175,9 @@ export class IndexDbWriter {
     if (this.failed) return;
     try { fn(); } catch (e) {
       this.failed = true;
-      logFail(e);
       try { this.db.exec('ROLLBACK'); } catch { /* not in a transaction */ }
       try { this.db.close(); } catch { /* ignore */ }
+      throw e;
     }
   }
 
@@ -270,10 +275,12 @@ export class IndexDbWriter {
     });
   }
 
-  /** Give up without writing (the gz save failed before its commit). */
+  /** Give up without writing (the save failed before its commit). A no-op once a write already failed or committed. */
   abort(): void {
-    this.guard(() => { this.db.exec('ROLLBACK'); this.db.close(); });
+    if (this.failed) return;
     this.failed = true;
+    try { this.db.exec('ROLLBACK'); } catch { /* committed or not in a transaction */ }
+    try { this.db.close(); } catch { /* ignore */ }
   }
 }
 
@@ -372,6 +379,11 @@ export function fileOfRef(ref: string): string {
  * transaction, so it is one save's snapshot. Null when there is no db or it is from another format.
  */
 export async function loadIndexDb(dir: string): Promise<CodebaseIndex | null> {
+  return (await loadIndexDbGen(dir))?.index ?? null;
+}
+
+/** loadIndexDb, plus the generation the snapshot holds. */
+export async function loadIndexDbGen(dir: string): Promise<{ index: CodebaseIndex; gen: number } | null> {
   let db: NativeDb;
   try { db = openDb(await loadDb(), dir, true); } catch { return null; }
   try {
@@ -389,28 +401,111 @@ export async function loadIndexDb(dir: string): Promise<CodebaseIndex | null> {
       void slot;
       files.set(path as string, decodeFile(path as string, rootDir, core, JSON.parse(build as string) as BuildFile, [mtime as number, size as number]));
     }
-    const out: number[][] = paths.map(() => []);
-    const inn: number[][] = paths.map(() => []);
-    for (const [slot, o, i] of db.query('SELECT slot, out, inn FROM adj')) {
-      out[slot as number] = JSON.parse(o as string) as number[];
-      inn[slot as number] = JSON.parse(i as string) as number[];
-    }
-    const postings = JSON.parse((db.query("SELECT data FROM blobs WHERE name = 'postings'")[0]?.[0] as string) ?? '{}') as Record<string, number[]>;
-    const edges = db.query('SELECT from_slot, to_slot, type, specifier FROM edges ORDER BY run, pos') as unknown as CoreEdge[];
-    const symRaw = db.query('SELECT from_slot, from_si, from_raw, to_slot, to_si, to_raw, type, line FROM call_edges ORDER BY run, pos')
-      .map(([fs, fsi, fr, ts, tsi, tr, ty, line]): SlimSymbolEdge => [joinRef(fs, fsi, fr), joinRef(ts, tsi, tr), ty as number, line as number]);
+    const { graph, symRaw } = readGraph(db, paths);
     db.exec('COMMIT');
-    const graph: GraphSeg = { edges, out, in: inn, postings };
     return {
-      rootDir,
-      indexedAt: meta.timestamp as number,
-      gitHead: (meta.gitHead ?? undefined) as unknown as string, // as the gz loader: absent → undefined
-      files,
-      ...decodeGraph(paths, graph),
-      symbolEdges: decodeSymbolEdges(paths, files, symRaw),
+      gen: meta.gen as number,
+      index: {
+        rootDir,
+        indexedAt: meta.timestamp as number,
+        gitHead: (meta.gitHead ?? undefined) as unknown as string, // absent → undefined
+        files,
+        ...decodeGraph(paths, graph),
+        symbolEdges: decodeSymbolEdges(paths, files, symRaw),
+      },
     };
   } catch {
     return null;
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
+}
+
+/** The graph half of a snapshot (adjacency, postings, file edges, call edges), still slot-encoded. */
+function readGraph(db: NativeDb, paths: string[]): { graph: GraphSeg; symRaw: SlimSymbolEdge[] } {
+  const out: number[][] = paths.map(() => []);
+  const inn: number[][] = paths.map(() => []);
+  for (const [slot, o, i] of db.query('SELECT slot, out, inn FROM adj')) {
+    out[slot as number] = JSON.parse(o as string) as number[];
+    inn[slot as number] = JSON.parse(i as string) as number[];
+  }
+  const postings = JSON.parse((db.query("SELECT data FROM blobs WHERE name = 'postings'")[0]?.[0] as string) ?? '{}') as Record<string, number[]>;
+  const edges = db.query('SELECT from_slot, to_slot, type, specifier FROM edges ORDER BY run, pos') as unknown as CoreEdge[];
+  const symRaw = db.query('SELECT from_slot, from_si, from_raw, to_slot, to_si, to_raw, type, line FROM call_edges ORDER BY run, pos')
+    .map(([fs, fsi, fr, ts, tsi, tr, ty, line]): SlimSymbolEdge => [joinRef(fs, fsi, fr), joinRef(ts, tsi, tr), ty as number, line as number]);
+  return { graph: { edges, out, in: inn, postings }, symRaw };
+}
+
+const CHUNK_COLS = 'slot, language, line_count, token_estimate, imported_by, transitive, flags, sym, ct, build, mtime, size';
+/** Rows of slots [start, end) as the chunk tuples the codec decodes ('' slots, which have no row, get the empties). */
+function readChunkRows(db: NativeDb, start: number, end: number): { core: CoreFile[]; build: BuildFile[]; fps: Array<[number, number] | undefined> } {
+  const core: CoreFile[] = new Array<CoreFile>(end - start).fill(EMPTY_CORE);
+  const build: BuildFile[] = new Array<BuildFile>(end - start).fill(EMPTY_BUILD);
+  const fps: Array<[number, number] | undefined> = new Array<[number, number] | undefined>(end - start).fill(undefined);
+  for (const [slot, lang, lines, tokens, imp, trans, flags, sym, ct, bld, mtime, size] of
+    db.query(`SELECT ${CHUNK_COLS} FROM files WHERE slot >= ? AND slot < ? ORDER BY slot`, [start, end])) {
+    const j = (slot as number) - start;
+    core[j] = [lang, lines, tokens, imp, trans, flags, JSON.parse(sym as string), ct === null ? 0 : JSON.parse(ct as string)] as CoreFile;
+    build[j] = JSON.parse(bld as string) as BuildFile;
+    fps[j] = [mtime as number, size as number];
+  }
+  return { core, build, fps };
+}
+
+/** What the keeper's paged load needs besides the per-chunk file rows. */
+export interface DbSnapshot {
+  rootDir: string; timestamp: number; gitHead: string | undefined; gen: number;
+  paths: string[]; graph: GraphSeg; symRaw: SlimSymbolEdge[];
+}
+
+/**
+ * The keeper's load: ONE read transaction (one save's snapshot), the file rows handed to `onChunk` `chunk` slots at a
+ * time so the heavy fields of the whole repo are never in memory together, then the graph. Null when there is no db or
+ * it is from another format.
+ */
+export async function loadIndexDbPaged(
+  dir: string, chunk: number,
+  onChunk: (n: number, core: CoreFile[], build: BuildFile[], fps: Array<[number, number] | undefined>, paths: string[], rootDir: string) => void,
+): Promise<DbSnapshot | null> {
+  let db: NativeDb;
+  try { db = openDb(await loadDb(), dir, true); } catch { return null; }
+  try {
+    db.exec('BEGIN');
+    const meta = readMeta(db);
+    if (meta.schema !== SCHEMA_VERSION || meta.version !== CACHE_VERSION || typeof meta.gen !== 'number') return null;
+    const slots = meta.slots as number;
+    const paths: string[] = new Array<string>(slots).fill('');
+    for (const [slot, path] of db.query('SELECT slot, path FROM files')) paths[slot as number] = path as string;
+    for (let n = 0; n * chunk < slots; n++) {
+      const { core, build, fps } = readChunkRows(db, n * chunk, Math.min((n + 1) * chunk, slots));
+      onChunk(n, core, build, fps, paths, meta.rootDir as string);
+    }
+    const { graph, symRaw } = readGraph(db, paths);
+    db.exec('COMMIT');
+    return {
+      rootDir: meta.rootDir as string, timestamp: meta.timestamp as number,
+      gitHead: (meta.gitHead ?? undefined) as string | undefined, gen: meta.gen, paths, graph, symRaw,
+    };
+  } catch {
+    return null;
+  } finally {
+    try { db.close(); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * Hydration: the core/build tuples of slots [start, end) — only if the db still holds generation `gen`, the one the
+ * paged index mirrors. (A rebuild child that replaced the rows leaves the keeper's memory describing a generation the
+ * db no longer has; serving its files from the new rows would mix two saves, so this throws and the caller reloads.)
+ */
+export async function readDbChunk(dir: string, gen: number, start: number, end: number): Promise<{ core: CoreFile[]; build: BuildFile[] }> {
+  const db = openDb(await loadDb(), dir, true);
+  try {
+    db.exec('BEGIN');
+    if (readMeta(db).gen !== gen) throw new Error(`index.db moved on from generation ${gen}: reload the index`);
+    const { core, build } = readChunkRows(db, start, end);
+    db.exec('COMMIT');
+    return { core, build };
   } finally {
     try { db.close(); } catch { /* ignore */ }
   }
@@ -443,8 +538,47 @@ export async function stampIndexDbHead(dir: string, gen: number | undefined, git
   }
 }
 
-export async function indexDbWriter(dir: string, prevGen: number | undefined): Promise<IndexDbWriter | null> {
-  return IndexDbWriter.open(dir, prevGen);
+
+// ---------------------------------------------------------------------------
+// Streamed build's spill: a throwaway SQLite file, one row per chunk
+// ---------------------------------------------------------------------------
+
+export const SPILL_DB = 'spill.db';
+
+/**
+ * Where the keeper's build child parks each chunk's heavy data (`spill-<pid>/spill.db`) until its streamed save pages
+ * it back in. Temp data read back once: no journal, no fsync. Every call is synchronous, so a chunk's objects are
+ * never alive across an await (see spillChunk).
+ */
+export class SpillDb {
+  private constructor(private db: NativeDb) {}
+
+  static async open(spillDir: string): Promise<SpillDb> {
+    const db = new (await loadDb())(join(spillDir, SPILL_DB), false);
+    try {
+      db.exec('PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; '
+        + 'CREATE TABLE IF NOT EXISTS chunks(n INTEGER PRIMARY KEY, core TEXT NOT NULL, build TEXT NOT NULL)');
+    } catch (e) {
+      try { db.close(); } catch { /* ignore */ }
+      throw e;
+    }
+    return new SpillDb(db);
+  }
+
+  put(n: number, coreJson: string, buildJson: string): void {
+    this.db.runMany('INSERT OR REPLACE INTO chunks VALUES (?,?,?)', [[n, coreJson, buildJson]]);
+  }
+
+  read(n: number): { core: CoreFile[]; build: BuildFile[] } {
+    const row = this.db.query('SELECT core, build FROM chunks WHERE n = ?', [n])[0];
+    if (!row) throw new Error(`spill has no chunk ${n}`);
+    return { core: JSON.parse(row[0] as string) as CoreFile[], build: JSON.parse(row[1] as string) as BuildFile[] };
+  }
+
+  /** Idempotent. Must run before the spill dir is removed (Windows can't delete an open file). */
+  close(): void {
+    try { this.db.close(); } catch { /* already closed */ }
+  }
 }
 
 // ---------------------------------------------------------------------------

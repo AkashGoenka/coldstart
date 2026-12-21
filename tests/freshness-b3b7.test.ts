@@ -12,13 +12,13 @@ import {
   updateKeeperState, readKeeperState, appendRepairLog, readRepairTail,
   keeperStatePath, repairLogPath,
 } from '../src/keeper-state.js';
-import { patchThreshold } from '../src/constants.js';
+import { patchThreshold, CACHE_VERSION } from '../src/constants.js';
 import {
   waitForKeeperCache, waitForCacheHead,
 } from '../src/keeper.js';
 import { runStatus } from '../src/status.js';
 import { writeLock } from '../src/daemon-lock.js';
-import { closeLazyIndex } from '../src/cache/index-db.js';
+import { closeLazyIndex, loadDb } from '../src/cache/index-db.js';
 import {
   saveCachedIndex, loadCachedIndex, getCacheDir,
 } from '../src/cache/disk-cache.js';
@@ -550,10 +550,23 @@ describe('keeper waits', () => {
   it('waitForKeeperCache: meta.json exists immediately → "ready"', async () => {
     const metaDir = getCacheDir(testRoot, cacheDir);
     fs.mkdirSync(metaDir, { recursive: true });
-    fs.writeFileSync(path.join(metaDir, 'meta.json'), '{}');
+    fs.writeFileSync(path.join(metaDir, 'meta.json'), JSON.stringify({ version: CACHE_VERSION }));
 
     const result = await waitForKeeperCache(testRoot, cacheDir, 5000);
     expect(result).toBe('ready');
+  });
+
+  it('waitForKeeperCache: a meta.json of an OLDER cache format is not ready — wait for the keeper\'s rebuild', async () => {
+    // Every user's cache right after a CACHE_VERSION bump. Calling it ready made the reader fail its loads and build
+    // the whole index in-process beside the keeper's own build, printing "no keeper available" (~1 GB on JMRI).
+    const metaDir = getCacheDir(testRoot, cacheDir);
+    fs.mkdirSync(metaDir, { recursive: true });
+    fs.writeFileSync(path.join(metaDir, 'meta.json'), JSON.stringify({ version: '20.0.0', gen: 7 }));
+    const started = Date.now();
+    const promise = waitForKeeperCache(testRoot, cacheDir, 2500);
+    setTimeout(() => fs.writeFileSync(path.join(metaDir, 'meta.json'), JSON.stringify({ version: CACHE_VERSION, gen: 1 })), 600);
+    expect(await promise).toBe('ready');
+    expect(Date.now() - started).toBeGreaterThanOrEqual(550);
   });
 
   it('waitForKeeperCache: no keeper + no meta after grace → "no-keeper"', async () => {
@@ -735,54 +748,71 @@ describe('disk-cache generations', () => {
     expect(loaded!.files.size).toBe(2);
   });
 
-  it('identical re-save reuses every segment file (compare, don\'t track)', async () => {
+  // index.db is the only store: a save compares each row's sha1 with the stored one and writes only what differs.
+  const dbOf = async (cdir: string) => { const Db = await loadDb(); return new Db(path.join(cdir, 'index.db')); };
+
+  it('identical re-save writes no file rows (compare, don\'t track)', async () => {
     const cdir = getCacheDir(testRoot, cacheDir);
     const readMeta = () => JSON.parse(fs.readFileSync(path.join(cdir, 'meta.json'), 'utf8'));
     await saveCachedIndex(makeIndex(testRoot), cacheDir);
     const m1 = readMeta();
     expect(m1.gen).toBe(1);
-    expect(Object.values(m1.segments).every((s: any) => s.file.startsWith('g1-'))).toBe(true);
+    expect(m1.segments).toBeUndefined(); // meta.json is only the commit marker
 
+    // Tamper with a column the row hash does not cover: only a save that REWROTE the row could undo it.
+    let db = await dbOf(cdir);
+    db.exec("UPDATE files SET line_count = 999 WHERE path = 'src/a.ts'");
+    db.close();
     await saveCachedIndex(makeIndex(testRoot), cacheDir);
     await saveCachedIndex(makeIndex(testRoot), cacheDir);
-    const m3 = readMeta();
-    expect(m3.gen).toBe(3);
-    // Same content → the manifest still points at the gen-1 files, and they are on disk.
-    expect(m3.segments).toEqual(m1.segments);
-    for (const s of Object.values(m3.segments) as any[]) expect(fs.existsSync(path.join(cdir, s.file))).toBe(true);
-    // Sketches are written per generation: this one and the previous survive, older ones are swept.
+    expect(readMeta().gen).toBe(3);
+    db = await dbOf(cdir);
+    expect(db.query("SELECT line_count FROM files WHERE path = 'src/a.ts'")[0][0]).toBe(999); // equal hash → untouched
+    db.close();
+
+    // …while a real change to that file is written.
+    const changed = makeIndex(testRoot);
+    changed.files.get('src/a.ts')!.lineCount = 50;
+    await saveCachedIndex(changed, cacheDir);
+    db = await dbOf(cdir);
+    expect(db.query("SELECT line_count FROM files WHERE path = 'src/a.ts'")[0][0]).toBe(50);
+    db.close();
+  });
+
+  it('a save keeps this and the previous sketches, and sweeps what an older cache format left behind', async () => {
+    const cdir = getCacheDir(testRoot, cacheDir);
+    fs.mkdirSync(cdir, { recursive: true });
+    for (const legacy of ['g1-core-0.json.gz', 'g1-table.json.gz', 'fingerprints.json', 'files-0.json', 'old.gz']) {
+      fs.writeFileSync(path.join(cdir, legacy), 'x');
+    }
+    await saveCachedIndex(makeIndex(testRoot), cacheDir);
+    await saveCachedIndex(makeIndex(testRoot), cacheDir);
+    await saveCachedIndex(makeIndex(testRoot), cacheDir);
     const files = fs.readdirSync(cdir);
     expect(files).toContain('g3-sketches.jsonl');
     expect(files).toContain('g2-sketches.jsonl');
     expect(files).not.toContain('g1-sketches.jsonl');
+    expect(files).toContain('index.db');
+    expect(files.filter((f) => /\.gz$|^fingerprints\.json$|^files-|^g\d+-(core|build|table|graph|callgraph)/.test(f))).toEqual([]);
   });
 
-  it('a changed segment gets a new file; the old one survives exactly one more save', async () => {
-    const cdir = getCacheDir(testRoot, cacheDir);
-    const readMeta = () => JSON.parse(fs.readFileSync(path.join(cdir, 'meta.json'), 'utf8'));
+  it('a changed index replaces the stored one: added files appear, deleted files are gone', async () => {
     await saveCachedIndex(makeIndex(testRoot, ['src/a.ts']), cacheDir);
     await saveCachedIndex(makeIndex(testRoot, ['src/a.ts', 'src/b.ts']), cacheDir);
-    // gen 2 rewrote the table; gen 1's table stays for a reader that read the gen-1 manifest moments ago
-    expect(readMeta().segments['table.json.gz'].file).toBe('g2-table.json.gz');
-    expect(fs.existsSync(path.join(cdir, 'g1-table.json.gz'))).toBe(true);
-
     await saveCachedIndex(makeIndex(testRoot, ['src/a.ts', 'src/b.ts', 'src/c.ts']), cacheDir);
-    expect(readMeta().segments['table.json.gz'].file).toBe('g3-table.json.gz');
-    expect(fs.existsSync(path.join(cdir, 'g2-table.json.gz'))).toBe(true);
-    expect(fs.existsSync(path.join(cdir, 'g1-table.json.gz'))).toBe(false);
-    const loaded = await loadCachedIndex(testRoot, cacheDir, 'full');
-    expect([...loaded!.files.keys()]).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts']);
+    expect([...(await loadCachedIndex(testRoot, cacheDir, 'full'))!.files.keys()]).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts']);
+    await saveCachedIndex(makeIndex(testRoot, ['src/a.ts']), cacheDir);
+    expect([...(await loadCachedIndex(testRoot, cacheDir, 'full'))!.files.keys()]).toEqual(['src/a.ts']);
   });
 
-  it('a damaged fingerprints.json reads as a cache miss', async () => {
+  it('an index.db written by another cache version reads as a cache miss', async () => {
     await saveCachedIndex(makeIndex(testRoot), cacheDir);
-    const cdir = getCacheDir(testRoot, cacheDir);
-    const file = JSON.parse(fs.readFileSync(path.join(cdir, 'meta.json'), 'utf8')).segments['fingerprints.json'].file;
-    fs.writeFileSync(path.join(cdir, file), '[[1,2]]');
+    const db = await dbOf(getCacheDir(testRoot, cacheDir));
+    db.exec("UPDATE meta SET v = '\"20.0.0\"' WHERE k = 'version'");
+    db.close();
     expect(await loadCachedIndex(testRoot, cacheDir, 'full')).toBeNull();
-    const lazy = await loadCachedIndex(testRoot, cacheDir, 'find');
-    expect(lazy).not.toBeNull(); // readers never read it
-    closeLazyIndex(lazy!); // an open index.db handle blocks the Windows cleanup
+    expect(await loadCachedIndex(testRoot, cacheDir, 'find')).toBeNull();
+    expect(await loadCachedIndex(testRoot, cacheDir, 'gs')).toBeNull();
   });
 
   it('load after each save returns latest data', async () => {
