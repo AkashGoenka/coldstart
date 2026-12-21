@@ -21,8 +21,6 @@ import { existsSync } from 'node:fs';
 import { join, resolve, basename, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { gzip as gzipCb, gunzip as gunzipCb } from 'node:zlib';
-import { promisify } from 'node:util';
 import type { CodebaseIndex, CacheMeta, IndexedFile } from '../types.js';
 import {
   EMPTY_CORE, EMPTY_BUILD, encodeFile, decodeFile, decodeGraph, decodeSymbolEdges, SYMBOL_EDGE_TYPES,
@@ -30,15 +28,13 @@ import {
 } from './codec.js';
 import {
   IndexDbWriter, openIndexDbLazy, stampIndexDbHead, loadIndexDbGen, loadIndexDbPaged, readDbChunk, INDEX_DB,
+  type SpillDb,
 } from './index-db.js';
 import { CACHE_VERSION, coldstartHome } from '../constants.js';
 import { sketchesJsonl } from '../embedder/sketch.js';
 import {
   isLight, toLight, makeLight, LightSymbol, mergeLightInto, pagers, pagerOf, chunkFingerprint, type Pager,
 } from './light.js';
-
-const gzip = promisify(gzipCb);
-const gunzip = promisify(gunzipCb);
 
 // A FUNCTION, not a const: a module-level const captures the value at import
 // time, so a COLDSTART_HOME set afterwards (tests) would be silently ignored.
@@ -66,44 +62,28 @@ export function getCacheDir(rootDir: string, baseCacheDir?: string): string {
 // Streamed build: spill
 // ---------------------------------------------------------------------------
 
-/** Write chunk `n` of a build in progress (its files, full, in table order) to the spill dir, in the cache's own
- *  core/build chunk format, gzip level 1 (it is read back once, minutes at most later). Counts that the link pass
- *  fills in later are stale in the spill; hydration takes every light field from memory (mergeLightInto). */
-export function spillChunk(spillDir: string, n: number, files: IndexedFile[]): Promise<void> {
-  // NOT async, on purpose: everything is serialized synchronously and only the two buffers cross the await (in
-  // writeSpill). An async function keeps its locals (the files, the encoded tuples) alive while it waits on gzip
-  // and the disk; objects alive across that wait get promoted to V8's old space, which on a small repo grew the
-  // build's peak by tens of MB.
+/** Write chunk `n` of a build in progress (its files, full, in table order) to the spill, in the cache's own
+ *  core/build chunk format (it is read back once, minutes at most later). Counts that the link pass fills in later
+ *  are stale in the spill; hydration takes every light field from memory (mergeLightInto).
+ *  Synchronous on purpose: a chunk's objects alive across an await get promoted to V8's old space, which on a small
+ *  repo grew the build's peak by tens of MB when the spill was gzip + async writes. */
+export function spillChunk(spill: SpillDb, n: number, files: IndexedFile[]): void {
   const core: CoreFile[] = [];
   const build: BuildFile[] = [];
   for (const f of files) { const [c, b] = encodeFile(f); core.push(c); build.push(b); }
-  return writeSpill(spillDir, n, Buffer.from(JSON.stringify(core)), Buffer.from(JSON.stringify(build)));
-}
-
-async function writeSpill(spillDir: string, n: number, coreRaw: Buffer, buildRaw: Buffer): Promise<void> {
-  const [coreGz, buildGz] = await Promise.all([gzip(coreRaw, { level: 1 }), gzip(buildRaw, { level: 1 })]);
-  await Promise.all([
-    writeFile(join(spillDir, `core-${n}.json.gz`), coreGz),
-    writeFile(join(spillDir, `build-${n}.json.gz`), buildGz),
-  ]);
+  spill.put(n, JSON.stringify(core), JSON.stringify(build));
 }
 
 /** Make `index` (every file light, in table order) a paged index over the spill, so a streamed save can page each
  *  chunk in. The chunk size must be the save's. */
-export function pageOverSpill(index: CodebaseIndex, spillDir: string): void {
+export function pageOverSpill(index: CodebaseIndex, spill: SpillDb): void {
   const slots = [...index.files.keys()];
   const order = new Map<string, number>();
   slots.forEach((id, i) => order.set(id, i));
   pagers.set(index, {
     chunk: FILES_CHUNK_SIZE, slots, order, nextOrder: slots.length,
     ctIndex: new Map(), savedFp: [],
-    read: async (n) => {
-      const [core, build] = await Promise.all([
-        readGz<CoreFile[]>(join(spillDir, `core-${n}.json.gz`)),
-        readGz<BuildFile[]>(join(spillDir, `build-${n}.json.gz`)),
-      ]);
-      return { core, build };
-    },
+    read: (n) => Promise.resolve(spill.read(n)),
   });
 }
 
@@ -112,12 +92,6 @@ export function spillChunkSize(): number { return FILES_CHUNK_SIZE; }
 // ---------------------------------------------------------------------------
 // Save
 // ---------------------------------------------------------------------------
-
-/** The streamed build's spill files (temp, level-1 gzip) are the only gzip left. */
-async function readGz<T>(path: string): Promise<T> {
-  const buf = await gunzip(await readFile(path));
-  return JSON.parse(buf.toString('utf8')) as T;
-}
 
 /** meta.json is the commit marker — its write must be atomic too. */
 async function writeMetaAtomic(dir: string, meta: unknown): Promise<void> {

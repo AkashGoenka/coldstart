@@ -150,6 +150,9 @@ export class IndexDbWriter {
     try {
       db = openDb(await loadDb(), dir, false);
       db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL');
+      // Write lock FIRST, then read the stored generation: read before the lock, another writer's commit could land
+      // in between and `storedGen` would describe rows this save then compares against.
+      db.exec('BEGIN IMMEDIATE');
       let meta = readMeta(db);
       if (meta.schema !== SCHEMA_VERSION || meta.version !== CACHE_VERSION) {
         db.exec(TABLES.map((t) => `DROP TABLE IF EXISTS ${t};`).join(''));
@@ -157,12 +160,12 @@ export class IndexDbWriter {
       }
       db.exec(SCHEMA);
       const w = new IndexDbWriter(db, typeof meta.gen === 'number' ? meta.gen : undefined);
-      db.exec('BEGIN IMMEDIATE');
       for (const [slot, path, h, mtime, size] of db.query('SELECT slot, path, h, mtime, size FROM files')) {
         w.stored.set(slot as number, { path: path as string, h: h as string, mtime: mtime as number, size: size as number });
       }
       return w;
     } catch (e) {
+      try { db?.exec('ROLLBACK'); } catch { /* not in a transaction */ }
       try { db?.close(); } catch { /* ignore */ }
       throw e;
     }
@@ -535,6 +538,48 @@ export async function stampIndexDbHead(dir: string, gen: number | undefined, git
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// Streamed build's spill: a throwaway SQLite file, one row per chunk
+// ---------------------------------------------------------------------------
+
+export const SPILL_DB = 'spill.db';
+
+/**
+ * Where the keeper's build child parks each chunk's heavy data (`spill-<pid>/spill.db`) until its streamed save pages
+ * it back in. Temp data read back once: no journal, no fsync. Every call is synchronous, so a chunk's objects are
+ * never alive across an await (see spillChunk).
+ */
+export class SpillDb {
+  private constructor(private db: NativeDb) {}
+
+  static async open(spillDir: string): Promise<SpillDb> {
+    const db = new (await loadDb())(join(spillDir, SPILL_DB), false);
+    try {
+      db.exec('PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; '
+        + 'CREATE TABLE IF NOT EXISTS chunks(n INTEGER PRIMARY KEY, core TEXT NOT NULL, build TEXT NOT NULL)');
+    } catch (e) {
+      try { db.close(); } catch { /* ignore */ }
+      throw e;
+    }
+    return new SpillDb(db);
+  }
+
+  put(n: number, coreJson: string, buildJson: string): void {
+    this.db.runMany('INSERT OR REPLACE INTO chunks VALUES (?,?,?)', [[n, coreJson, buildJson]]);
+  }
+
+  read(n: number): { core: CoreFile[]; build: BuildFile[] } {
+    const row = this.db.query('SELECT core, build FROM chunks WHERE n = ?', [n])[0];
+    if (!row) throw new Error(`spill has no chunk ${n}`);
+    return { core: JSON.parse(row[0] as string) as CoreFile[], build: JSON.parse(row[1] as string) as BuildFile[] };
+  }
+
+  /** Idempotent. Must run before the spill dir is removed (Windows can't delete an open file). */
+  close(): void {
+    try { this.db.close(); } catch { /* already closed */ }
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Lazy reader (find / gs): an index that reads rows on demand

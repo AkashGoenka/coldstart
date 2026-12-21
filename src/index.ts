@@ -49,7 +49,7 @@ import {
   spillChunk, pageOverSpill, spillChunkSize,
 } from './cache/disk-cache.js';
 import { toLight } from './cache/light.js';
-import { closeLazyIndex, lazyIndexIsCurrent, pauseLazyIndex, resumeLazyIndex } from './cache/index-db.js';
+import { closeLazyIndex, lazyIndexIsCurrent, pauseLazyIndex, resumeLazyIndex, SpillDb } from './cache/index-db.js';
 import { resetParsers } from './indexer/extractors/parser-factory.js';
 import { mkdir, rm, readdir } from 'node:fs/promises';
 import { notifySketchesSaved } from './embedder/notify.js';
@@ -323,9 +323,11 @@ export async function streamBuildAndSave(
   await removeDeadSpills(cacheDir);
   await rm(spillDir, { recursive: true, force: true });
   await mkdir(spillDir, { recursive: true });
+  const spillDb = await SpillDb.open(spillDir);
   // The keeper stops a build child with SIGTERM (it exits, or the lockfile goes). Node's default SIGTERM exit skips
-  // `finally`, which left spill-<pid>/ (a gzipped copy of the index's heavy data) in the cache dir for good.
+  // `finally`, which left spill-<pid>/ (a copy of the index's heavy data) in the cache dir for good.
   const onTerm = (): void => {
+    spillDb.close(); // before the rm: Windows can't delete an open file
     try { rmSync(spillDir, { recursive: true, force: true }); } catch { /* removeDeadSpills catches it next time */ }
     process.exit(143);
   };
@@ -344,13 +346,10 @@ export async function streamBuildAndSave(
     const CHUNK = spillChunkSize();
     let pending: IndexedFile[] = [];
     let spilled = 0;
-    let spillP: Promise<void> = Promise.resolve();
-    const spill = async (): Promise<void> => {
-      await spillP; // one spill in flight: bounds the serialized chunks waiting on gzip
-      const chunk = pending;
+    const spill = (): void => {
+      spillChunk(spillDb, spilled++, pending);
+      for (const f of pending) files.set(f.id, toLight(f));
       pending = [];
-      spillP = spillChunk(spillDir, spilled++, chunk);
-      for (const f of chunk) files.set(f.id, toLight(f));
     };
     const BATCH_SIZE = 100;
     const PROGRESS_INTERVAL = 500;
@@ -386,7 +385,7 @@ export async function streamBuildAndSave(
         importsById.set(file.id, file.imports);
         langCount[batch[j].language] = (langCount[batch[j].language] ?? 0) + 1;
         pending.push(file);
-        if (pending.length === CHUNK) await spill();
+        if (pending.length === CHUNK) spill();
       }
       const prevMilestone = Math.floor((parsedCount - batch.length) / PROGRESS_INTERVAL);
       const currMilestone = Math.floor(parsedCount / PROGRESS_INTERVAL);
@@ -395,8 +394,7 @@ export async function streamBuildAndSave(
         log(quiet, `[coldstart] ${parsedCount} / ${walkedFiles.length} parsed (${pct}%)`);
       }
     }
-    if (pending.length) await spill();
-    await spillP;
+    if (pending.length) spill();
     // Nothing parses after pass 1: drop the tree-sitter runtime (~80 MB of wasm memory on JMRI, external to the JS
     // heap) so the next GC during the save can return it.
     resetParsers();
@@ -422,7 +420,7 @@ export async function streamBuildAndSave(
     // --- pass 3: streamed save -------------------------------------------------
     clearInflight(rootDir);
     markInflight(rootDir, 'save', undefined, { baseCacheDir });
-    pageOverSpill(index, spillDir);
+    pageOverSpill(index, spillDb);
     const postings = new PostingsBuilder();
     const link = symbolEdgeLinker(outEdges, files, inEdges);
     await saveCachedIndex(index, baseCacheDir, {
@@ -436,6 +434,7 @@ export async function streamBuildAndSave(
   } finally {
     process.off('SIGTERM', onTerm);
     clearInflight(rootDir, baseCacheDir);
+    spillDb.close();
     await rm(spillDir, { recursive: true, force: true });
   }
 }
