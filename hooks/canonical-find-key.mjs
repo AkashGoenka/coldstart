@@ -16,7 +16,10 @@
  */
 
 const FIND_RE = /coldstart\s+find\b|index\.js\s+find\b/;
-const TERM_SPLIT_RE = /[\s[\]|,()'".]+/;
+const TERM_SPLIT_RE = /[\s[\]|,()'".^$?*+{}]+/;
+// find.ts REGEX_ESCAPE_RE: grep-style escapes (`\|` `\b` `\.`) separate terms.
+const REGEX_ESCAPE_RE = /\\[bBwWsSdDnrtAzZ[\]]|\\/g;
+const BRACKET_EXPR_RE = /\[[^\]]*\]/g;
 const IDENT_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 const FLAGS_WITH_VALUE = new Set(["--path", "--max", "-p", "-m"]);
 
@@ -48,7 +51,7 @@ export function canonicalFindKey(cmd) {
       }
     } else {
       // parseTerms: identifiers >= 3 chars, lowercased, deduped
-      for (const w of t.split(TERM_SPLIT_RE)) {
+      for (const w of t.replace(REGEX_ESCAPE_RE, " ").replace(BRACKET_EXPR_RE, " ").split(TERM_SPLIT_RE)) {
         if (w.length >= 3 && IDENT_RE.test(w)) terms.push(w.toLowerCase());
       }
     }

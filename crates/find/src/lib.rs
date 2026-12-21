@@ -138,9 +138,35 @@ fn js_ws(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}'
         | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
 }
+/// find.ts REGEX_ESCAPE_RE: `\` + one of bBwWsSdDnrtAzZ[] (an escaped bracket is literal, never a bracket expression), or a lone `\`, becomes one space.
+fn strip_regex_escapes(raw: &str) -> String {
+    let mut s = String::with_capacity(raw.len());
+    let mut it = raw.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            if let Some(&n) = it.peek() {
+                if matches!(n, 'b' | 'B' | 'w' | 'W' | 's' | 'S' | 'd' | 'D' | 'n' | 'r' | 't' | 'A' | 'z' | 'Z' | '[' | ']') { it.next(); }
+            }
+            s.push(' ');
+        } else { s.push(c); }
+    }
+    // find.ts BRACKET_EXPR_RE: `[` up to the next `]` (no `]` between) becomes one space, left to right.
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find('[') {
+        match rest[i + 1..].find(']') {
+            Some(j) => { out.push_str(&rest[..i]); out.push(' '); rest = &rest[i + 1 + j + 1..]; }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
+}
 fn parse_terms(raw: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for w in raw.split(|c: char| js_ws(c) || matches!(c, '[' | ']' | '|' | ',' | '(' | ')' | '\'' | '"' | '.')) {
+    let cleaned = strip_regex_escapes(raw);
+    for w in cleaned.split(|c: char| js_ws(c) || matches!(c, '[' | ']' | '|' | ',' | '(' | ')' | '\'' | '"' | '.'
+        | '^' | '$' | '?' | '*' | '+' | '{' | '}')) {
         let b = w.as_bytes();
         if b.len() < 3 || !(b[0].is_ascii_alphabetic() || b[0] == b'_') { continue; }
         if !b.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') { continue; }

@@ -140,11 +140,19 @@ export function foldSep(s: string): string {
   return s.replace(/[-_]/g, '');
 }
 
-/** Clean a raw query into distinct, matchable terms (identifiers ≥3 chars). */
+/** Regex escapes in a grep-style query: a class/anchor escape (`\b` `\w` `\s` `\d` …), an escaped bracket (literal, so not a bracket expression), or any other backslash.
+ *  Replaced by a space so `a\|b`, `\bSCHEMA\b`, `json\.gz` keep their identifiers. Mirrored in crates/find
+ *  (strip_regex_escapes) and hooks/canonical-find-key.mjs. */
+export const REGEX_ESCAPE_RE = /\\[bBwWsSdDnrtAzZ[\]]|\\/g;
+/** A bracket expression (`[A-Z]`, `[[:space:]`) matches one character, never an identifier: dropped after escapes. */
+export const BRACKET_EXPR_RE = /\[[^\]]*\]/g;
+
+/** Clean a raw query into distinct, matchable terms (identifiers ≥3 chars). Grep/regex syntax (escapes, `^ $ ? * + { }`)
+ *  separates terms, so an agent's grep pattern works as a find query. */
 export function parseTerms(raw: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
-  for (const w of raw.split(/[\s[\]|,()'".]+/)) {
+  for (const w of raw.replace(REGEX_ESCAPE_RE, ' ').replace(BRACKET_EXPR_RE, ' ').split(/[\s[\]|,()'".^$?*+{}]+/)) {
     if (w.length < 3 || !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(w)) continue;
     const key = w.toLowerCase();
     if (seen.has(key)) continue;
