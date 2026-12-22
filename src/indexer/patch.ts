@@ -14,6 +14,15 @@ import { addCSharpSyntheticEdges } from './csharp-synthetic.js';
 import { addDjangoSyntheticEdges } from './django-synthetic.js';
 import { hydrateFiles } from '../cache/disk-cache.js';
 import { pagerOf, patchContentPostings } from '../cache/light.js';
+import { SymbolEdgeTable } from '../cache/symbol-edge-table.js';
+
+/** Remove every symbol edge whose `end` is the file or one of its symbols. */
+function dropSymbolEdges(index: CodebaseIndex, end: 'from' | 'to', fileId: string): void {
+  const edges = index.symbolEdges;
+  if (edges instanceof SymbolEdgeTable) { edges.dropFile(end, fileId); return; }
+  const prefix = fileId + '#';
+  index.symbolEdges = [...edges].filter((se) => se[end] !== fileId && !se[end].startsWith(prefix));
+}
 
 /**
  * Incrementally patches the in-memory index for a set of changed files.
@@ -133,10 +142,7 @@ export async function patchIndex(
     index.outEdges.set(fileId, []);
 
     // Remove symbolEdges originating from this file or its symbols
-    const prefix = fileId + '#';
-    index.symbolEdges = index.symbolEdges.filter(
-      se => se.from !== fileId && !se.from.startsWith(prefix),
-    );
+    dropSymbolEdges(index, 'from', fileId);
   }
 
   // -------------------------------------------------------------------------
@@ -156,10 +162,7 @@ export async function patchIndex(
     // changed files; the callers aren't in the change set, and a dangling
     // se.to fails the invariant lint and forces a full rebuild on every
     // delete of a referenced file.
-    const deletedPrefix = fileId + '#';
-    index.symbolEdges = index.symbolEdges.filter(
-      se => se.to !== fileId && !se.to.startsWith(deletedPrefix),
-    );
+    dropSymbolEdges(index, 'to', fileId);
 
     // Remove fileId from each importer's outEdges array
     for (const importerId of deletedImporters) {

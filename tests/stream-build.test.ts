@@ -18,7 +18,7 @@ const fixturesDir = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fix
 
 const canon = (ix: CodebaseIndex | null): Record<string, string[]> => {
   if (!ix) throw new Error('cache did not load');
-  const sorted = (xs: unknown[]): string[] => xs.map((x) => JSON.stringify(x)).sort();
+  const sorted = (xs: Iterable<unknown>): string[] => [...xs].map((x) => JSON.stringify(x)).sort();
   const adj = (m: Map<string, string[]>): string[] => [...m].map(([k, v]) => `${k}>${[...v].sort().join(',')}`).sort();
   return {
     files: [...ix.files.values()].map((f) => JSON.stringify(f)).sort(),

@@ -127,6 +127,9 @@ function joinRef(slot: Val, si: Val, raw: Val): SymRef {
   return si !== null ? [slot as number, si as number] : (slot as number);
 }
 
+/** The call edges of one save, encoded when asked for: a list of all of them would only live until the commit. */
+export interface SymEdgeRows { length: number; from(i: number): SymRef; at(i: number): SlimSymbolEdge }
+
 interface StoredFile { path: string; h: string; mtime: number; size: number }
 
 /**
@@ -208,7 +211,7 @@ export class IndexDbWriter {
    */
   finish(args: {
     index: CodebaseIndex; gen: number; paths: string[]; fps: Array<[number, number]>;
-    edges: CoreEdge[]; out: number[][]; inn: number[][]; postingsJson: string; symEdges: SlimSymbolEdge[];
+    edges: CoreEdge[]; out: number[][]; inn: number[][]; postingsJson: string; symEdges: SymEdgeRows;
   }): void {
     this.guard(() => {
       const { db } = this;
@@ -259,9 +262,9 @@ export class IndexDbWriter {
       syncRuns(db, KIND_EDGES, edges.length, (i) => edges[i][0],
         (i) => { const e = edges[i]; return `${e[0]},${e[1]},${e[2]},${JSON.stringify(e[3])}\n`; },
         (i) => edges[i] as Val[]);
-      syncRuns(db, KIND_CALLS, symEdges.length, (i) => refKey(symEdges[i][0]),
-        (i) => { const e = symEdges[i]; return `${refStr(e[0])},${refStr(e[1])},${e[2]},${e[3]}\n`; },
-        (i) => { const [f, t, ty, line] = symEdges[i]; return [...splitRef(f), ...splitRef(t), ty, line]; });
+      syncRuns(db, KIND_CALLS, symEdges.length, (i) => refKey(symEdges.from(i)),
+        (i) => { const e = symEdges.at(i); return `${refStr(e[0])},${refStr(e[1])},${e[2]},${e[3]}\n`; },
+        (i) => { const [f, t, ty, line] = symEdges.at(i); return [...splitRef(f), ...splitRef(t), ty, line]; });
 
       const ix = args.index;
       const meta: Record<string, unknown> = {
@@ -401,7 +404,8 @@ export async function loadIndexDbGen(dir: string): Promise<{ index: CodebaseInde
       void slot;
       files.set(path as string, decodeFile(path as string, rootDir, core, JSON.parse(build as string) as BuildFile, [mtime as number, size as number]));
     }
-    const { graph, symRaw } = readGraph(db, paths);
+    const graph = readGraph(db, paths);
+    const symRaw = readCallEdges(db);
     db.exec('COMMIT');
     return {
       gen: meta.gen as number,
@@ -421,8 +425,8 @@ export async function loadIndexDbGen(dir: string): Promise<{ index: CodebaseInde
   }
 }
 
-/** The graph half of a snapshot (adjacency, postings, file edges, call edges), still slot-encoded. */
-function readGraph(db: NativeDb, paths: string[]): { graph: GraphSeg; symRaw: SlimSymbolEdge[] } {
+/** The graph half of a snapshot (adjacency, postings, file edges), still slot-encoded. */
+function readGraph(db: NativeDb, paths: string[]): GraphSeg {
   const out: number[][] = paths.map(() => []);
   const inn: number[][] = paths.map(() => []);
   for (const [slot, o, i] of db.query('SELECT slot, out, inn FROM adj')) {
@@ -431,9 +435,28 @@ function readGraph(db: NativeDb, paths: string[]): { graph: GraphSeg; symRaw: Sl
   }
   const postings = JSON.parse((db.query("SELECT data FROM blobs WHERE name = 'postings'")[0]?.[0] as string) ?? '{}') as Record<string, number[]>;
   const edges = db.query('SELECT from_slot, to_slot, type, specifier FROM edges ORDER BY run, pos') as unknown as CoreEdge[];
-  const symRaw = db.query('SELECT from_slot, from_si, from_raw, to_slot, to_si, to_raw, type, line FROM call_edges ORDER BY run, pos')
+  return { edges, out, in: inn, postings };
+}
+
+/** Every call edge in order. */
+function readCallEdges(db: NativeDb): SlimSymbolEdge[] {
+  return db.query('SELECT from_slot, from_si, from_raw, to_slot, to_si, to_raw, type, line FROM call_edges ORDER BY run, pos')
     .map(([fs, fsi, fr, ts, tsi, tr, ty, line]): SlimSymbolEdge => [joinRef(fs, fsi, fr), joinRef(ts, tsi, tr), ty as number, line as number]);
-  return { graph: { edges, out, in: inn, postings }, symRaw };
+}
+
+/** The same edges handed over `CALL_PAGE` at a time, so the keeper's load never holds all the rows (V8 keeps the heap
+ *  pages they passed through). (run, pos) is the table's primary key, so each page is a range read. */
+const CALL_PAGE = 4096;
+function eachCallEdge(db: NativeDb, fn: (e: SlimSymbolEdge) => void): void {
+  let run: Val = null, pos: Val = -1;
+  for (;;) {
+    const rows: Val[][] = db.query(
+      `SELECT from_slot, from_si, from_raw, to_slot, to_si, to_raw, type, line, run, pos FROM call_edges
+       ${run === null ? '' : 'WHERE (run, pos) > (?, ?)'} ORDER BY run, pos LIMIT ${CALL_PAGE}`, run === null ? [] : [run, pos]);
+    for (const [fs, fsi, fr, ts, tsi, tr, ty, line] of rows) fn([joinRef(fs, fsi, fr), joinRef(ts, tsi, tr), ty as number, line as number]);
+    if (rows.length < CALL_PAGE) return;
+    [run, pos] = rows[rows.length - 1].slice(8);
+  }
 }
 
 const CHUNK_COLS = 'slot, language, line_count, token_estimate, imported_by, transitive, flags, sym, ct, build, mtime, size';
@@ -455,17 +478,19 @@ function readChunkRows(db: NativeDb, start: number, end: number): { core: CoreFi
 /** What the keeper's paged load needs besides the per-chunk file rows. */
 export interface DbSnapshot {
   rootDir: string; timestamp: number; gitHead: string | undefined; gen: number;
-  paths: string[]; graph: GraphSeg; symRaw: SlimSymbolEdge[];
+  paths: string[]; graph: GraphSeg;
 }
 
 /**
  * The keeper's load: ONE read transaction (one save's snapshot), the file rows handed to `onChunk` `chunk` slots at a
- * time so the heavy fields of the whole repo are never in memory together, then the graph. Null when there is no db or
+ * time so the heavy fields of the whole repo are never in memory together, then the call edges one by one, then the
+ * rest of the graph. Null when there is no db or
  * it is from another format.
  */
 export async function loadIndexDbPaged(
   dir: string, chunk: number,
   onChunk: (n: number, core: CoreFile[], build: BuildFile[], fps: Array<[number, number] | undefined>, paths: string[], rootDir: string) => void,
+  onCallEdge: (e: SlimSymbolEdge, paths: string[]) => void,
 ): Promise<DbSnapshot | null> {
   let db: NativeDb;
   try { db = openDb(await loadDb(), dir, true); } catch { return null; }
@@ -480,11 +505,12 @@ export async function loadIndexDbPaged(
       const { core, build, fps } = readChunkRows(db, n * chunk, Math.min((n + 1) * chunk, slots));
       onChunk(n, core, build, fps, paths, meta.rootDir as string);
     }
-    const { graph, symRaw } = readGraph(db, paths);
+    eachCallEdge(db, (e) => onCallEdge(e, paths));
+    const graph = readGraph(db, paths);
     db.exec('COMMIT');
     return {
       rootDir: meta.rootDir as string, timestamp: meta.timestamp as number,
-      gitHead: (meta.gitHead ?? undefined) as string | undefined, gen: meta.gen, paths, graph, symRaw,
+      gitHead: (meta.gitHead ?? undefined) as string | undefined, gen: meta.gen, paths, graph,
     };
   } catch {
     return null;
@@ -786,8 +812,7 @@ export async function openIndexDbLazy(
     let symbolEdges: CodebaseIndex['symbolEdges'] | null = profile === 'find' ? [] : null;
     Object.defineProperty(index, 'symbolEdges', {
       enumerable: true,
-      get: () => symbolEdges ??= decodeSymbolEdges(paths, files, db.query('SELECT from_slot, from_si, from_raw, to_slot, to_si, to_raw, type, line FROM call_edges ORDER BY run, pos')
-        .map(([fs, fsi, fr, ts, tsi, tr, ty, line]): SlimSymbolEdge => [joinRef(fs, fsi, fr), joinRef(ts, tsi, tr), ty as number, line as number])),
+      get: () => symbolEdges ??= decodeSymbolEdges(paths, files, readCallEdges(db)),
     });
     lazyHandles.set(index, h);
     if (probeVersion !== undefined) trackedOpen.set(dbPath, (trackedOpen.get(dbPath) ?? 0) + 1);
