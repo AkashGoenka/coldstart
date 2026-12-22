@@ -75,6 +75,13 @@ export interface SymbolEdge {
   line?: number;        // call-site line in the `from` symbol's file (calls edges only; 0/undefined = unknown)
 }
 
+/** What `index.symbolEdges` promises: ordered, countable, appendable. A SymbolEdge[] everywhere except the keeper's
+ *  paged index, which packs them (src/cache/symbol-edge-table.ts). */
+export interface SymbolEdgeList extends Iterable<SymbolEdge> {
+  readonly length: number;
+  push(edge: SymbolEdge): number;
+}
+
 export interface IndexedFile {
   id: string;               // relative path, used as stable key
   path: string;             // absolute path
@@ -116,7 +123,7 @@ export interface CodebaseIndex {
   rootDir: string;
   files: Map<string, IndexedFile>;       // id → IndexedFile
   edges: Edge[];                         // file-level import edges
-  symbolEdges: SymbolEdge[];             // symbol-level edges (calls, extends, implements, exports)
+  symbolEdges: SymbolEdgeList;           // symbol-level edges (calls, extends, implements, exports)
   outEdges: Map<string, string[]>;       // fileId → [fileId] (imports)
   inEdges: Map<string, string[]>;        // fileId → [fileId] (importers)
   contentTokenPostings: Map<string, string[]>;  // rare content token (df 2–5) → fileIds; derived from files' contentTokens, rebuilt on load/patch

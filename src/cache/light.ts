@@ -104,7 +104,8 @@ export function mergeLightInto(full: IndexedFile, light: IndexedFile): IndexedFi
  *  - `order`: live file id → position. Saved files = their slot; files added since the last save get positions
  *    after every slot, in the order they entered `index.files` — so `order` always sorts like Map order.
  *  - `ctIndex`: every content token → the eligible files holding it (buildContentTokenPostings' eligibility), in
- *    Map order. Lets a patch keep the df 2–5 postings exact without reading every file's contentTokens.
+ *    Map order; a token only one file holds (most of them) maps to that id itself, not to a list. Lets a patch keep
+ *    the df 2–5 postings exact without reading every file's contentTokens.
  *  - `savedFp`: per chunk, the light-field fingerprint at the last load/save (see chunkFingerprint).
  *  - `gen`: the index.db generation this index mirrors (a save's, or the one it was loaded from); undefined for a
  *    build's spill pager. `read` refuses to serve a chunk from any other generation.
@@ -116,7 +117,7 @@ export interface Pager {
   slots: string[];
   order: Map<string, number>;
   nextOrder: number;
-  ctIndex: Map<string, string[]>;
+  ctIndex: Map<string, string | string[]>;
   savedFp: string[];
   gen?: number;
   read(n: number): Promise<{ core: CoreFile[]; build: BuildFile[] }>;
@@ -159,6 +160,15 @@ function insertByOrder(list: string[], id: string, order: Map<string, number>): 
   list.splice(lo, 0, id);
 }
 
+function holders(pager: Pager, token: string): readonly string[] {
+  const held = pager.ctIndex.get(token);
+  return held === undefined ? [] : typeof held === 'string' ? [held] : held;
+}
+function setHolders(pager: Pager, token: string, ids: string[]): void {
+  if (ids.length === 0) pager.ctIndex.delete(token);
+  else pager.ctIndex.set(token, ids.length === 1 ? ids[0] : ids);
+}
+
 /**
  * Patch Phase 8 for a paged index: move the changed files' tokens in `ctIndex`, then re-derive only the touched
  * tokens' postings. Equal to buildContentTokenPostings over all files (same membership, same per-token file order);
@@ -174,28 +184,25 @@ export function patchContentPostings(
   for (const f of removed) {
     if (!ctEligible(f)) continue;
     for (const t of Object.keys(f.contentTokens!)) {
-      const list = pager.ctIndex.get(t);
-      if (!list) continue;
-      const i = list.indexOf(f.id);
-      if (i !== -1) list.splice(i, 1);
+      const held = pager.ctIndex.get(t);
+      if (held === undefined) continue;
+      const left = typeof held === 'string' ? (held === f.id ? [] : [held]) : held.filter((id) => id !== f.id);
+      setHolders(pager, t, left);
       touched.add(t);
     }
   }
   for (const f of added) {
     if (!ctEligible(f)) continue;
     for (const t of Object.keys(f.contentTokens!)) {
-      let list = pager.ctIndex.get(t);
-      if (!list) pager.ctIndex.set(t, list = []);
+      const list = holders(pager, t).slice();
       insertByOrder(list, f.id, pager.order);
+      setHolders(pager, t, list);
       touched.add(t);
     }
   }
   for (const t of touched) {
-    const list = pager.ctIndex.get(t);
-    if (!list || list.length === 0) {
-      pager.ctIndex.delete(t);
-      index.contentTokenPostings.delete(t);
-    } else if (list.length >= CONTENT_TOKEN_DF_MIN && list.length <= CONTENT_TOKEN_DF_MAX) {
+    const list = holders(pager, t);
+    if (list.length >= CONTENT_TOKEN_DF_MIN && list.length <= CONTENT_TOKEN_DF_MAX) {
       index.contentTokenPostings.set(t, list.slice());
     } else {
       index.contentTokenPostings.delete(t);

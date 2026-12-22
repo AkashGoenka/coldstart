@@ -21,15 +21,16 @@ import { existsSync } from 'node:fs';
 import { join, resolve, basename, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 
-import type { CodebaseIndex, CacheMeta, IndexedFile } from '../types.js';
+import type { CodebaseIndex, CacheMeta, IndexedFile, SymbolEdge, SymbolEdgeList } from '../types.js';
 import {
-  EMPTY_CORE, EMPTY_BUILD, encodeFile, decodeFile, decodeGraph, decodeSymbolEdges, SYMBOL_EDGE_TYPES,
-  type CoreFile, type BuildFile, type CoreEdge, type SymRef, type SlimSymbolEdge, type GraphSeg,
+  EMPTY_CORE, EMPTY_BUILD, encodeFile, decodeFile, decodeGraph, SYMBOL_EDGE_TYPES,
+  type CoreFile, type BuildFile, type CoreEdge, type SymRef, type GraphSeg,
 } from './codec.js';
 import {
   IndexDbWriter, openIndexDbLazy, stampIndexDbHead, loadIndexDbGen, loadIndexDbPaged, readDbChunk, INDEX_DB,
-  type SpillDb,
+  type SpillDb, type SymEdgeRows,
 } from './index-db.js';
+import { SymbolEdgeTable, splitRef, joinRef } from './symbol-edge-table.js';
 import { CACHE_VERSION, coldstartHome } from '../constants.js';
 import { sketchesJsonl } from '../embedder/sketch.js';
 import {
@@ -92,6 +93,24 @@ export function spillChunkSize(): number { return FILES_CHUNK_SIZE; }
 // ---------------------------------------------------------------------------
 // Save
 // ---------------------------------------------------------------------------
+
+/** `index.symbolEdges` as the rows a save compares and writes, each encoded when the save reaches it. */
+function symEdgeRows(edges: SymbolEdgeList, encode: (head: string, name: string | null) => SymRef): SymEdgeRows {
+  if (edges instanceof SymbolEdgeTable) {
+    return {
+      length: edges.length,
+      from: (i) => edges.encodeEnd(i, 'from', encode),
+      at: (i) => [edges.encodeEnd(i, 'from', encode), edges.encodeEnd(i, 'to', encode), edges.typeAt(i), edges.lineAt(i)],
+    };
+  }
+  const list = Array.isArray(edges) ? edges as SymbolEdge[] : [...edges];
+  const ref = (r: string): SymRef => encode(...splitRef(r));
+  return {
+    length: list.length,
+    from: (i) => ref(list[i].from),
+    at: (i) => { const e = list[i]; return [ref(e.from), ref(e.to), SYMBOL_EDGE_TYPES.indexOf(e.type), e.line ?? 0]; },
+  };
+}
 
 /** meta.json is the commit marker — its write must be atomic too. */
 async function writeMetaAtomic(dir: string, meta: unknown): Promise<void> {
@@ -254,16 +273,17 @@ export async function saveCachedIndex(
       symIdx.set(id, m);
     }
 
-    const encodeSymRef = (ref: string): SymRef => {
-      const fileRef = refOf.get(ref);
-      if (fileRef !== undefined) return fileRef;
-      const hash = ref.indexOf('#');
-      if (hash > 0) {
-        const fr = refOf.get(ref.slice(0, hash));
-        const si = fr !== undefined ? symIdx.get(ref.slice(0, hash))!.get(ref.slice(hash + 1)) : undefined;
-        if (fr !== undefined && si !== undefined) return [fr, si];
+    // a path holding a '#' is the one file ref that arrives split in two
+    const hashInPath = paths.some((p) => p.includes('#'));
+    const encodeRefParts = (head: string, name: string | null): SymRef => {
+      const fr = refOf.get(head);
+      if (name === null) return fr ?? head;
+      if (hashInPath) {
+        const whole = refOf.get(joinRef(head, name));
+        if (whole !== undefined) return whole;
       }
-      return ref; // unresolvable — keep verbatim
+      const si = fr !== undefined ? symIdx.get(head)!.get(name) : undefined;
+      return fr !== undefined && si !== undefined ? [fr, si] : joinRef(head, name); // unresolvable — keep verbatim
     };
 
     // --- file rows, chunk by chunk ---------------------------------------------
@@ -324,10 +344,7 @@ export async function saveCachedIndex(
     const edges = keptEdges.map((e): CoreEdge => [refOf.get(e.from)!, refOf.get(e.to)!, e.type, e.specifier]);
 
     // --- callgraph (gs) -------------------------------------------------------
-    const symEdges = index.symbolEdges.map((e): SlimSymbolEdge => [
-      encodeSymRef(e.from), encodeSymRef(e.to),
-      SYMBOL_EDGE_TYPES.indexOf(e.type), e.line ?? 0,
-    ]);
+    const symEdges = symEdgeRows(index.symbolEdges, encodeRefParts);
 
     // Embedder daemon input (docs/embedder-daemon-design.md §2): `g<gen>-sketches.jsonl`, read by name, written
     // fresh every generation.
@@ -425,7 +442,8 @@ export async function loadCachedIndexPaged(
   const dir = getCacheDir(rootDir, baseCacheDir);
   const chunkSize = FILES_CHUNK_SIZE;
   const files = new Map<string, IndexedFile>();
-  const ctIndex = new Map<string, string[]>();
+  const ctIndex: Pager['ctIndex'] = new Map();
+  const symbolEdges = new SymbolEdgeTable();
   const snap = await loadIndexDbPaged(dir, chunkSize, (n, core, build, fps, paths, root) => {
     for (let j = 0; j < core.length; j++) {
       const idx = n * chunkSize + j;
@@ -437,8 +455,10 @@ export async function loadCachedIndexPaged(
       // = ctEligible on the decoded file (buildContentTokenPostings' eligibility)
       if (!isTestFile && !isBarrel && contentTokens !== 0) {
         for (const t of Object.keys(contentTokens)) {
-          const list = ctIndex.get(t);
-          if (list) list.push(rel); else ctIndex.set(t, [rel]);
+          const held = ctIndex.get(t);
+          if (held === undefined) ctIndex.set(t, rel);
+          else if (typeof held === 'string') ctIndex.set(t, [held, rel]);
+          else held.push(rel);
         }
       }
       const fp = fps[j];
@@ -451,8 +471,19 @@ export async function loadCachedIndexPaged(
         ...(b.x ?? {}),
       }, slim.map((s) => new LightSymbol(rel, s[0], s[1], s[2]))));
     }
+  }, ([from, to, type, line], paths) => {
+    const split = (ref: SymRef): [string, string | null] => {
+      if (typeof ref === 'string') return splitRef(ref);
+      const path = paths[typeof ref === 'number' ? ref : ref[0]];
+      const name = typeof ref === 'number' ? null : files.get(path)!.symbols[ref[1]].name;
+      return path.includes('#') ? splitRef(joinRef(path, name)) : [path, name];
+    };
+    const [fh, fn] = split(from), [th, tn] = split(to);
+    symbolEdges.add(fh, fn, th, tn, type, line);
   });
   if (!snap) return null;
+  // push() leaves spare capacity in every list; these live as long as the keeper
+  for (const [t, held] of ctIndex) if (typeof held !== 'string') ctIndex.set(t, held.slice());
   const { paths } = snap;
   const order = new Map<string, number>();
   paths.forEach((p, i) => { if (p) order.set(p, i); });
@@ -462,7 +493,7 @@ export async function loadCachedIndexPaged(
     gitHead: snap.gitHead as string,
     files,
     ...decodeGraph(paths, snap.graph),
-    symbolEdges: decodeSymbolEdges(paths, files, snap.symRaw),
+    symbolEdges,
   };
   const chunkCount = Math.ceil(paths.length / chunkSize);
   const savedFp = Array.from({ length: chunkCount }, (_v, n) => chunkFingerprint(loaded, paths, n, chunkSize));
